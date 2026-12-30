@@ -1,7 +1,7 @@
 # Custom Music Player — Implementation Plan
 
-Native Linux media player in **Rust + GPUI**, styled after foobar2000
-(see [reference images](../reference/)). This document is the working plan;
+Native Linux media player in **Rust + GPUI**, styled after foobar2000.
+This document is the working plan;
 it is meant to be updated as decisions are made.
 
 ---
@@ -431,7 +431,7 @@ checked by time and size, so this is quick and the window is usable meanwhile.
 
 ## 8. UI plan (GPUI)
 
-### 8.1 Layout (from Foobar_Browse.png)
+### 8.1 Layout
 
 ```
 ┌ Menu bar: File Edit View Playback Library Help ────────────────┐
@@ -501,7 +501,7 @@ Components:
   nearest-neighbor aliasing. Pre-decode each cover once (to the display size)
   and reuse a shared image cache so large artwork isn't resampled every frame.
 
-### 8.3 Tag editor dialog (from Foobar_TagEditing.png)
+### 8.3 Tag editor dialog
 
 - Non-modal window with tabs: **Metadata / Details / ReplayGain / Artwork**.
 - Metadata tab: two-column table (`Name | Value`) of editable tags, including

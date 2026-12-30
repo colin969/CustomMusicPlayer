@@ -164,7 +164,7 @@ Continue Phase D of this Rust + GPUI desktop music player.
 
 First read, in full: TOOLS.md, docs/TASKS.md (Phase D + "Visual QA"),
 docs/PLAN.md (§8 UI, §9 libraries, §10 config), docs/BACKEND_API.md and
-docs/gpui/api-notes.md. Look at docs/reference/*.png. Phases A–C are complete;
+docs/gpui/api-notes.md. Phases A–C are complete;
 unticked tasks and "Open defects" in docs/TASKS.md are what is left.
 
 Work through the unticked tasks in dependency order, open defects first.
@@ -175,7 +175,7 @@ For each task:
 1. Use theme tokens, never hardcoded colors.
 2. Add headless tests in crates/app/tests/ui.rs for every interaction the task
    adds, and take a screenshot in both themes.
-3. Read the screenshots and compare them with docs/reference/. List each
+3. Read the screenshots and compare them with docs/PLAN.md §8. List each
    deviation; fix it or say why it is deferred.
 4. Run `cargo test --workspace` and `cargo clippy --workspace --all-targets`.
 5. Tick the task in docs/TASKS.md only once its Verify step has passed.

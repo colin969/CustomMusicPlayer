@@ -27,11 +27,11 @@ For any UI task (T14–T22) and at the integration stage:
 
 1. Add or update headless tests in `crates/app/tests/ui.rs` and take
    screenshots in both themes (see "Testing the UI" in [TOOLS.md](../TOOLS.md)).
-2. Read the images, compare them against [docs/reference/](./reference/) and
+2. Read the images, compare them against [PLAN.md](./PLAN.md) §8 and
    list *specific* deviations.
 3. Fix each one, or record it as deferred with the reason.
 
-Checklist (derived from the reference):
+Checklist (derived from foobar2000):
 
 - Menu bar: File / Edit / View / Playback / Library / Help.
 - Transport bar with controls + seek slider, directly above the status bar (the
@@ -301,7 +301,7 @@ fails if a target is missed:
 | One arrow key | 4 ms | 32 ms |
 
 ### ✅ T28 — Visual QA (full)
-- Every view in both themes against docs/reference/, including dialogs, menus,
+- Every view in both themes against foobar2000, including dialogs, menus,
   drag feedback and small window sizes.
 - Verify: no critical deviations.
 

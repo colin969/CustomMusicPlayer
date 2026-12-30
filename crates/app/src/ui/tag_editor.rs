@@ -1,4 +1,4 @@
-//! Tag editor window (docs/reference/Foobar_TagEditing.png). Edits one or
+//! Tag editor window. Edits one or
 //! more tracks; only fields the user changed are written.
 
 use std::path::{Path, PathBuf};
