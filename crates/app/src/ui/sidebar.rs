@@ -9,14 +9,14 @@ use core::query::{AlbumFacet, ArtistFacet, FilterState};
 use gpui::{
     App, AppContext, ClickEvent, Context, Div, DragMoveEvent, Entity, InteractiveElement,
     IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
-    RenderImage, Stateful, StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window,
-    div, img, list, px, rgb,
+    RenderImage, StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window, div, img,
+    list, px, rgb,
 };
 
 use super::drag::{DraggedPlaylist, DraggedTracks, Ghost};
 use super::keys::{Confirm, Dismiss};
+use super::power::{Page, describe};
 use super::text_input::TextInput;
-use super::widgets::check_box;
 use super::{RootView, Source};
 use crate::theme::Theme;
 
@@ -26,7 +26,6 @@ pub const SIDEBAR_WIDTH: f32 = 268.0;
 const HEADER_HEIGHT: f32 = 22.0;
 const SECTION_PADDING: f32 = 8.0;
 const MAX_PLAYLIST_ROWS: f32 = 5.0;
-const MAX_LIBRARY_ROWS: f32 = 6.0;
 /// The artist and album lists keep this many rows; the cover shrinks instead.
 const MIN_FACET_ROWS: f32 = 3.0;
 const ROW_GAP: f32 = 6.0;
@@ -125,6 +124,10 @@ impl Sidebar {
         self.libraries = libraries;
     }
 
+    pub fn libraries(&self) -> &[(i64, String)] {
+        &self.libraries
+    }
+
     pub fn render(
         &self,
         theme: &Theme,
@@ -167,92 +170,52 @@ impl Sidebar {
                 true,
             ))
             .child(render_playlists(theme, playlists, cx))
-            .child(self.render_libraries(theme, filter, active, cx))
+            .child(self.render_library_row(theme, filter, active, cx))
             .child(render_cover_panel(theme, cover))
     }
 
-    /// Checkbox list of libraries. None ticked means no restriction.
-    fn render_libraries(
+    /// What the library filter is set to. Opens it in the power menu.
+    fn render_library_row(
         &self,
         theme: &Theme,
         filter: &FilterState,
         active: bool,
         cx: &mut Context<RootView>,
     ) -> impl IntoElement {
-        let mut rows = div()
+        let row = div()
             .id("library-filter")
             .flex()
-            .flex_col()
-            .max_h(px(theme.row_height * MAX_LIBRARY_ROWS))
-            .overflow_y_scroll()
+            .flex_none()
+            .items_center()
+            .h(px(theme.row_height))
+            .px(px(SECTION_PADDING))
+            .gap(px(ROW_GAP))
             .bg(rgb(theme.list_bg.value()))
+            .child(div().flex_none().child("Library"))
             .child(
-                library_row(
-                    theme,
-                    0,
-                    "All",
-                    None,
-                    active && filter.library_ids.is_empty(),
-                )
-                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                    root.apply_filter(|filter| filter.library_ids.clear(), cx)
-                })),
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_right()
+                    .opacity(0.65)
+                    .child(describe(&self.libraries, filter)),
             );
-        for (ix, (id, name)) in self.libraries.iter().enumerate() {
-            let id = *id;
-            let checked = filter.library_ids.contains(&id);
-            rows = rows.child(
-                library_row(theme, ix + 1, name, Some(checked), active && checked).on_click(
-                    cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        root.apply_filter(|filter| toggle_library(filter, id), cx)
-                    }),
-                ),
-            );
-        }
+        let row = if active && !filter.library_ids.is_empty() {
+            row.bg(rgb(theme.selection.value()))
+        } else {
+            let hover = rgb(theme.hover.value());
+            row.hover(move |style| style.bg(hover))
+        };
         div()
-            .flex()
-            .flex_col()
             .flex_none()
             .border_t_1()
             .border_color(rgb(theme.gridline.value()))
-            .child(section_header(theme, "Library"))
-            .child(rows)
-    }
-}
-
-fn toggle_library(filter: &mut FilterState, id: i64) {
-    match filter.library_ids.iter().position(|other| *other == id) {
-        Some(ix) => {
-            filter.library_ids.remove(ix);
-        }
-        None => filter.library_ids.push(id),
-    }
-}
-
-fn library_row(
-    theme: &Theme,
-    ix: usize,
-    label: &str,
-    checkbox: Option<bool>,
-    selected: bool,
-) -> Stateful<Div> {
-    let mut row = div()
-        .id(("library-row", ix))
-        .flex()
-        .flex_none()
-        .items_center()
-        .h(px(theme.row_height))
-        .px(px(SECTION_PADDING))
-        .gap(px(ROW_GAP));
-    if let Some(checked) = checkbox {
-        row = row.child(check_box(theme, checked.into()));
-    }
-    row = row.child(div().min_w(px(0.0)).truncate().child(label.to_string()));
-    if selected {
-        row.bg(rgb(theme.selection.value()))
-    } else {
-        let hover = rgb(theme.hover.value());
-        row.hover(move |style| style.bg(hover))
+            .child(
+                row.on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                    root.open_power_menu(Page::Libraries, window, cx)
+                })),
+            )
     }
 }
 
@@ -624,16 +587,6 @@ mod tests {
                 },
             ]
         );
-    }
-
-    #[test]
-    fn toggling_libraries_adds_and_removes_them() {
-        let mut filter = FilterState::default();
-        toggle_library(&mut filter, 3);
-        toggle_library(&mut filter, 1);
-        assert_eq!(filter.library_ids, [3, 1]);
-        toggle_library(&mut filter, 3);
-        assert_eq!(filter.library_ids, [1]);
     }
 
     #[test]

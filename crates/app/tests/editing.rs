@@ -44,10 +44,10 @@ fn field_y(ix: usize) -> f32 {
 }
 
 /// Centre of the "+" in the playlist header, for a sidebar with the queue,
-/// `playlists` playlists and the four standard libraries plus "All".
+/// `playlists` playlists and the library filter below them.
 fn add_playlist_y(playlists: usize) -> f32 {
     let art_top = HEIGHT - STATUS_BAR_HEIGHT - TRANSPORT_HEIGHT - SIDEBAR_WIDTH - 1.0;
-    let library_section = 1.0 + 22.0 + ROW * 5.0;
+    let library_section = 1.0 + ROW;
     art_top - library_section - ROW * (playlists as f32 + 1.0) - 11.0
 }
 
@@ -230,7 +230,7 @@ fn playlists_are_created_named_reordered_and_deleted() {
     let mut ui = Harness::new(library(), Theme::light());
     ui.key("ctrl-a");
     ui.right_click(X, track_y(0));
-    ui.click(X + 30.0, entry_y(track_y(0), 4) + 7.0); // Add to New Playlist
+    ui.click(X + 30.0, entry_y(track_y(0), 5) + 7.0); // Add to New Playlist
     ui.type_text("Late Night");
     ui.key("enter");
     let playlist = ui.read(|r| r.playlists()[0].clone());
@@ -243,7 +243,7 @@ fn playlists_are_created_named_reordered_and_deleted() {
     // Move the second track up.
     ui.right_click(X, flat_y(1));
     ui.screenshot("playlist-menu");
-    ui.click(X + 30.0, entry_y(flat_y(1), 4) + 7.0);
+    ui.click(X + 30.0, entry_y(flat_y(1), 5) + 7.0);
     assert_eq!(titles(&ui)[..2], ["Alpha 2", "Alpha 1"]);
     // Playback stays within the playlist and its order.
     ui.double_click(X, flat_y(0));
@@ -252,7 +252,7 @@ fn playlists_are_created_named_reordered_and_deleted() {
     assert_eq!(playing.as_deref(), Some("Alpha 1"));
     // Remove it.
     ui.right_click(X, flat_y(0));
-    ui.click(X + 30.0, entry_y(flat_y(0), 6) + 7.0);
+    ui.click(X + 30.0, entry_y(flat_y(0), 7) + 7.0);
     assert_eq!(titles(&ui).len(), 4);
     ui.screenshot("playlist");
 
@@ -717,11 +717,20 @@ fn every_view_in_both_themes() {
         ui.double_click(X, track_y(1));
         ui.move_mouse(X, track_y(2)); // hover
         shot(&mut ui, "main");
+        ui.key("ctrl-p");
+        shot(&mut ui, "power");
+        ui.key("l");
+        ui.key("3");
+        ui.key("4");
+        shot(&mut ui, "power-libraries");
+        ui.key("a");
+        ui.key("escape");
         ui.click(160.0, MENU_BAR_HEIGHT / 2.0);
         shot(&mut ui, "menu");
         ui.key("escape");
         ui.click(60.0, playlist_y(0, 2));
         ui.right_click(X, flat_y(1));
+        ui.move_mouse(X + 30.0, entry_y(flat_y(1), 4));
         shot(&mut ui, "popup");
         ui.key("escape");
         let to = (X, flat_y(2) + ROW * 0.3);
@@ -1115,4 +1124,59 @@ fn selecting_by_dragging_scrolls_the_list() {
     assert_eq!(selected.len(), 99);
     assert_eq!(selected[0], "Alpha 2");
     ui.drop_at((from.0, bottom + 20.0));
+}
+
+#[test]
+fn the_context_menu_changes_the_libraries_of_the_selection() {
+    let mut ui = Harness::new(library(), Theme::light());
+    let ids = ui.read(|r| r.tracks().iter().map(|t| t.id).collect::<Vec<_>>());
+    let names = |ui: &Harness, ix: usize| -> Vec<String> {
+        let conn = ui.db.db().lock();
+        let all = libraries::list(&conn).unwrap();
+        let of = core::db::dao::tracks::libraries_for(&conn, ids[ix]).unwrap();
+        let of = all.into_iter().filter(|(id, _)| of.contains(id));
+        of.map(|(_, name)| name).collect()
+    };
+    // ASMR, Audiobook, Music, Soundtrack, next to the entry that opens them.
+    let library = |track: usize, ix: usize| (X + 270.0, entry_y(track_y(track), 4 + ix));
+    let open = |ui: &mut Harness, track: usize| {
+        ui.right_click(X, track_y(track));
+        ui.move_mouse(X + 30.0, entry_y(track_y(track), 4));
+    };
+    let click = |ui: &mut Harness, (x, y): (f32, f32)| ui.click(x, y);
+
+    // All tracks start in Music.
+    open(&mut ui, 0);
+    click(&mut ui, library(0, 3));
+    assert_eq!(names(&ui, 0), ["Music", "Soundtrack"]);
+    ui.key("escape");
+
+    // Only one of the two is in Soundtrack: that adds the other, then removes both.
+    ui.click_with(X, track_y(1), Modifiers::shift());
+    open(&mut ui, 0);
+    ui.screenshot("track-libraries");
+    click(&mut ui, library(0, 3));
+    assert_eq!(names(&ui, 1), ["Music", "Soundtrack"]);
+    click(&mut ui, library(0, 3));
+    assert_eq!([names(&ui, 0), names(&ui, 1)], [["Music"], ["Music"]]);
+    // It is still open, and notices an undo.
+    ui.key("ctrl-z");
+    ui.key("ctrl-z");
+    assert_eq!(names(&ui, 0), ["Music", "Soundtrack"]);
+    assert_eq!(names(&ui, 1), ["Music"]);
+    click(&mut ui, library(0, 3));
+    assert_eq!(names(&ui, 1), ["Music", "Soundtrack"]);
+    ui.key("escape");
+    assert_eq!(names(&ui, 2), ["Music"]);
+
+    // Tracks that leave the filtered list can still be changed further.
+    ui.key("ctrl-p");
+    ui.key("l");
+    ui.key("3");
+    ui.key("escape");
+    open(&mut ui, 2);
+    click(&mut ui, library(2, 2));
+    assert_eq!(titles(&ui).len(), 4);
+    click(&mut ui, library(2, 1));
+    assert_eq!(names(&ui, 2), ["Audiobook"]);
 }

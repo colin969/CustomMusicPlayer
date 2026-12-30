@@ -47,6 +47,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("space", menu::PlayPause, player),
         KeyBinding::new("ctrl-a", menu::SelectAll, player),
         KeyBinding::new("alt-enter", menu::EditTags, player),
+        KeyBinding::new("ctrl-p", menu::PowerMenu, player),
         KeyBinding::new("ctrl-z", menu::Undo, player),
         KeyBinding::new("ctrl-shift-z", menu::Redo, player),
         KeyBinding::new("ctrl-y", menu::Redo, player),

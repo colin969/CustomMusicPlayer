@@ -24,7 +24,7 @@ use core::queue::RepeatMode;
 use core::scan::ScanEvent;
 use gpui::{
     AppContext, BorrowAppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
+    IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
     PathPromptOptions, Pixels, Point, Render, SharedString, Styled, Subscription, Window, div, px,
     rgb,
 };
@@ -47,6 +47,7 @@ pub mod keys;
 pub mod menu;
 mod menubar;
 mod popup;
+mod power;
 pub mod settings;
 mod sidebar;
 mod slider;
@@ -54,6 +55,7 @@ mod status_bar;
 pub mod tag_editor;
 pub mod text_input;
 mod track_area;
+mod track_libraries;
 mod transport;
 mod widgets;
 
@@ -196,6 +198,10 @@ pub struct RootView {
     /// Playlist being renamed in the sidebar.
     renaming: Option<Renaming>,
     popup: Option<Popup>,
+    /// Page of the power menu, while it is open.
+    power: Option<power::Page>,
+    /// Tracks whose libraries the context menu changes.
+    tagging: track_libraries::Tagging,
     config: Config,
     files: Option<Files>,
     /// State last written to disk.
@@ -281,6 +287,8 @@ impl RootView {
             },
             renaming: None,
             popup: None,
+            power: None,
+            tagging: Default::default(),
             config,
             files,
             saved: state,
@@ -558,6 +566,7 @@ impl RootView {
     }
 
     fn refresh_library(&mut self) {
+        self.refresh_library_submenu();
         if self.source == Source::Queue {
             self.refresh_queue();
             self.refresh_all();
@@ -977,7 +986,11 @@ impl RootView {
 
     fn show_popup(&mut self, at: Point<Pixels>, entries: Vec<Entry>, cx: &mut Context<Self>) {
         self.open_menu = None;
-        self.popup = Some(Popup { at, entries });
+        self.popup = Some(Popup {
+            at,
+            entries,
+            libraries_open: false,
+        });
         cx.notify();
     }
 
@@ -992,7 +1005,11 @@ impl RootView {
             entries.push(Entry::new("Add to Queue", Choice::AddToQueue));
             entries.push(Entry::new("Replace Queue", Choice::ReplaceQueue));
         }
-        entries.extend([Entry::new("Edit Tags…", Choice::EditTags), Entry::Separator]);
+        entries.push(Entry::new("Edit Tags…", Choice::EditTags));
+        if !self.sidebar.libraries().is_empty() {
+            entries.push(Entry::Libraries);
+        }
+        entries.push(Entry::Separator);
         let open = self.manual_playlist();
         if self.can_arrange() {
             let remove = match open {
@@ -1447,7 +1464,18 @@ impl Render for RootView {
                 .text_color(rgb(theme.text.value()))
                 .font_family(FONT_FAMILY)
                 .text_size(px(theme.base_font_size))
-                .key_context("Player")
+                // The power menu takes every key while it is open.
+                .key_context(if self.power.is_some() {
+                    "PowerMenu"
+                } else {
+                    "Player"
+                })
+                .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                    view.power_key(&event.keystroke, cx)
+                }))
+                .on_action(cx.listener(|view, _: &menu::PowerMenu, window, cx| {
+                    view.open_power_menu(power::Page::Root, window, cx)
+                }))
                 .track_focus(&self.focus)
                 .on_action(cx.listener(|view, _: &menu::AddFolder, _, cx| view.pick_folder(cx)))
                 .on_action(cx.listener(|view, _: &menu::RescanLibrary, _, cx| {
@@ -1627,6 +1655,20 @@ impl Render for RootView {
             root = root
                 .child(menubar::render_backdrop(cx))
                 .child(popup::render(&theme, popup, window, cx));
+            if popup.libraries_open {
+                let libraries = self.sidebar.libraries();
+                root = root.child(
+                    popup::render_libraries(&theme, popup, libraries, &self.tagging, window, cx)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        if let Some(page) = self.power {
+            let libraries = self.sidebar.libraries();
+            let menu =
+                power::render(&theme, page, libraries, &self.filter, window, cx).into_any_element();
+            root = root.child(menubar::render_backdrop(cx)).child(menu);
         }
 
         root

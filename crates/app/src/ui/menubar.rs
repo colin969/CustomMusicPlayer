@@ -77,6 +77,7 @@ pub fn render(
             .hover(move |style| style.bg(rgb(hover.value())))
             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                 this.popup = None;
+                this.power = None;
                 this.open_menu = if this.open_menu == Some(ix) {
                     None
                 } else {
@@ -100,7 +101,8 @@ pub fn render(
 }
 
 fn close_menu(root: &mut RootView, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<RootView>) {
-    if root.open_menu.take().is_some() | root.popup.take().is_some() {
+    let open = root.open_menu.take().is_some() | root.popup.take().is_some();
+    if root.power.take().is_some() || open {
         cx.notify();
     }
 }

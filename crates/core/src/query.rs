@@ -11,14 +11,16 @@ use crate::db::Db;
 /// Active sidebar/search filters. Empty fields impose no restriction.
 ///
 /// `artist_id` matches the album artist (the sidebar "Artist" facet).
-/// `album_id` matches a single album. `library_ids` use OR semantics: an album
-/// matches when it has at least one of the selected libraries. `search` is an
-/// FTS query string (empty = no search).
+/// `album_id` matches a single album. A track matches `library_ids`
+/// when it is in at least one of them, or in every one with `all_libraries`.
+/// `search` is an FTS query string (empty = no search).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FilterState {
     pub artist_id: Option<i64>,
     pub album_id: Option<i64>,
     pub library_ids: Vec<i64>,
+    #[serde(default)]
+    pub all_libraries: bool,
     pub search: String,
 }
 
@@ -116,7 +118,14 @@ fn filter_clauses(
         }
     }
 
-    if include_libs && !filter.library_ids.is_empty() {
+    if include_libs && filter.all_libraries {
+        for library_id in &filter.library_ids {
+            sql.push_str(
+                " AND t.id IN (SELECT track_id FROM track_libraries WHERE library_id = ?)",
+            );
+            params.push(Value::Integer(*library_id));
+        }
+    } else if include_libs && !filter.library_ids.is_empty() {
         let placeholders = vec!["?"; filter.library_ids.len()].join(", ");
         sql.push_str(&format!(
             " AND t.id IN (SELECT track_id FROM track_libraries \
@@ -627,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn library_filter_uses_or_semantics_and_empty_means_all() -> anyhow::Result<()> {
+    fn library_filter_matches_any_or_all_and_empty_means_everything() -> anyhow::Result<()> {
         let seeded = seed()?;
         let db = seeded.tmp.db();
 
@@ -663,6 +672,21 @@ mod tests {
 
         let all = tracks(db, &FilterState::default())?;
         assert_eq!(titles(&rows), titles(&all));
+
+        // Only what is in both.
+        let mut every = FilterState {
+            all_libraries: true,
+            ..both
+        };
+        assert_eq!(titles(&tracks(db, &every)?), ["C Distinctive", "C Other"]);
+        assert_eq!(count(db, &every)?, 2);
+        assert_eq!(albums(db, &every)?.len(), 1);
+        every.library_ids.clear();
+        assert_eq!(tracks(db, &every)?.len(), all.len());
+
+        // Filters saved before there was a choice match any.
+        let old = r#"{"artist_id":null,"album_id":null,"library_ids":[1],"search":""}"#;
+        assert!(!serde_json::from_str::<FilterState>(old)?.all_libraries);
         Ok(())
     }
 

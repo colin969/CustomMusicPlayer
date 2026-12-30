@@ -302,6 +302,7 @@ struct FilterState {
     artist_id: Option<i64>,      // sidebar "Artist" facet (album artist)
     album_id: Option<i64>,       // sidebar "Album" facet
     library_ids: Vec<i64>,       // active libraries (empty = all)
+    all_libraries: bool,         // in all of them, not just any
     search: String,              // FTS query (empty = none)
 }
 ```
@@ -329,7 +330,7 @@ ORDER BY a.title, t.disc_number, t.track_number, t.title;
   grouped queries, themselves scoped by the *other* active filters (foobar-style
   "facets" that shrink as you filter).
 - **Library filter semantics**: a track matches if it is in *any* of the selected
-  libraries (OR). Empty selection = no restriction. Per track, so that e.g.
+  libraries (OR), or in *all* of them (AND) if switched. Empty selection = no restriction. Per track, so that e.g.
   instrumentals can be kept out of an album. Measured with 20,000 tracks before
   the change: no slower than per album (one large library 131 ms instead of
   187 ms for all four queries, a small one 22 ms instead of 35 ms).
@@ -462,8 +463,12 @@ Components:
   unlike in foobar, so the seek slider is next to the playing time (user's
   choice, 2026-12-30). Output selector dropdown: later.
 - **ArtistFacet / AlbumFacet** — virtualized lists with counts, `All (N)` rows.
-- **LibraryFilter** — multiselect (checkbox list) of libraries; drives
-  `FilterState.library_ids`.
+- **Library row** — one line in the sidebar naming the active library filter.
+  Clicking it opens the filter in the power menu.
+- **Power menu** (`ui/power.rs`, Ctrl+P) — a floating tree of options picked with
+  single keys; the user names the keys. It takes every key while open. Esc
+  closes, Backspace goes back a level. So far: `L` library filter, with 1–9 and 0
+  (then with Ctrl) to toggle libraries, `O` for AND/OR and `A` for no filter.
 - **TrackTable** — `uniform_list`-style virtualized rows mixing two row types:
   album group headers (art thumbnail + "album artist / album title") and track
   rows with columns Artist | # | Title | Album | Year | Bitrate | Length.
@@ -512,11 +517,12 @@ Components:
 - New tracks from scan join the libraries of their album if all its tracks are in
   the same ones, else the default library. That is `Music`, also after renaming
   it. If the user removes it, they get no library and only show under "All".
-- UI: multiselect list in the sidebar; the set of selected libraries is part of
+- UI: the library filter in the power menu (§8); the set of selected libraries is part of
   `FilterState` and scopes the tracklist *and* shuffle/playback.
 - **Default: no library filter active** (show everything). Filter state is
   persisted and restored on startup if the preference enables it (§10).
-- The tag editor's "Details" tab sets the libraries of the selected tracks. For a
+- The Libraries submenu of the track context menu, or the tag editor's "Details"
+  tab, sets the libraries of the selected tracks. For a
   whole album, select it by its heading.
 
 ---

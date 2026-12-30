@@ -338,6 +338,21 @@ Known differences from foobar: no spectrum display or output device list, and
 - Verify: `opus`, `player`, `scan`, `query`, `edit`, `migrations` tests in `core`
   and the queue tests in `editing.rs`.
 
+### ✅ Power menu and AND/OR library filter (user's requests, 2026-12-30)
+- **AND/OR**: `FilterState.all_libraries`. Also kept in playlists made from the
+  filter; older ones match any.
+- **Power menu** (Ctrl+P, `ui/power.rs`), floating so that the list updates
+  behind it. To add an option, extend `Act` and `items`.
+- **Sidebar**: the library list became one row that opens the menu.
+- **Libraries submenu** in the track context menu (`ui/track_libraries.rs`):
+  toggles libraries for the selection and stays open. Saved in the background,
+  undone with Ctrl+Z. The tracks are fixed when it opens, so they can be changed
+  further after leaving the filtered list. (The user chose this over a power
+  menu page.)
+- Next: more options, with keys the user will name.
+- Verify: `power` unit tests, `query` test for any/all, and
+  `library_filter_limits_the_table_and_what_plays` in `ui.rs`.
+
 ### Out of scope for now
 Decided by the user on 2026-12-30:
 - **General search box**: the user is considering a different, power-user

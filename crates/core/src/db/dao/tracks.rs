@@ -337,6 +337,18 @@ pub fn libraries_for(conn: &Connection, track_id: i64) -> anyhow::Result<Vec<i64
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
+/// How many of the tracks are in each library. Libraries with none are left out.
+pub fn library_counts(conn: &Connection, track_ids: &[i64]) -> anyhow::Result<Vec<(i64, usize)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT library_id, COUNT(*) FROM track_libraries
+         WHERE track_id IN (SELECT value FROM json_each(?1)) GROUP BY library_id",
+    )?;
+    let counts = stmt.query_map([serde_json::to_string(track_ids)?], |row| {
+        Ok((row.get(0)?, row.get::<_, i64>(1)? as usize))
+    })?;
+    Ok(counts.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The libraries all tracks of an album are in, or `None` if they differ or
 /// there are no tracks.
 pub fn common_libraries(conn: &Connection, album_id: i64) -> anyhow::Result<Option<Vec<i64>>> {

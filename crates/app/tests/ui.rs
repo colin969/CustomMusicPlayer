@@ -210,13 +210,27 @@ fn library_filter_limits_the_table_and_what_plays() {
     };
     let mut ui = Harness::new(db, Theme::light());
 
-    // ASMR, Audiobook, Music, Soundtrack: the row above the art panel.
-    let y = HEIGHT - STATUS_BAR_HEIGHT - TRANSPORT_HEIGHT - SIDEBAR_WIDTH - 11.0;
-    ui.click(60.0, y);
+    // ASMR, Audiobook, Music, Soundtrack.
+    ui.key("ctrl-p");
+    ui.screenshot("power-menu");
+    ui.key("l");
+    ui.key("4");
     assert_eq!(ui.read(|r| r.filter().library_ids.clone()), [soundtrack]);
     assert_eq!(ui.read(|r| r.tracks().len()), 2);
-    ui.move_mouse(60.0, y - 22.0);
+    // Nothing is in both, but some are in either.
+    ui.key("3");
+    assert_eq!(ui.read(|r| r.tracks().len()), 6);
+    ui.key("o");
+    assert_eq!(ui.read(|r| r.tracks().len()), 0);
     ui.screenshot("library-filter");
+    ui.key("3");
+    // Keys do not reach the track list behind it.
+    ui.key("space");
+    assert_eq!(playing(&ui), None);
+    ui.key("escape");
+    ui.key("3");
+    assert_eq!(ui.read(|r| r.tracks().len()), 2);
+    ui.screenshot("library-row");
 
     ui.dispatch(menu::ToggleShuffle);
     ui.dispatch(menu::PlayPause);
@@ -226,8 +240,18 @@ fn library_filter_limits_the_table_and_what_plays() {
     }
     assert_eq!(playing(&ui), None);
 
+    // The row above the art panel opens it as well.
+    let y = HEIGHT - STATUS_BAR_HEIGHT - TRANSPORT_HEIGHT - SIDEBAR_WIDTH - 11.0;
     ui.click(60.0, y);
+    ui.key("a");
     assert_eq!(ui.read(|r| r.tracks().len()), 6);
+    // Back to the first page, where 4 does nothing.
+    ui.key("backspace");
+    ui.key("4");
+    assert_eq!(ui.read(|r| r.tracks().len()), 6);
+    ui.key("ctrl-p");
+    ui.key("space");
+    assert!(playing(&ui).is_some());
 }
 
 #[test]

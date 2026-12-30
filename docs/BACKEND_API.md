@@ -28,7 +28,8 @@ Schema matches `docs/PLAN.md` §4.4 + §4.5. Libraries `Music`, `Soundtrack`,
 pub struct FilterState {
     pub artist_id: Option<i64>,   // ALBUM artist facet (sidebar "Artist")
     pub album_id: Option<i64>,
-    pub library_ids: Vec<i64>,    // OR semantics; empty = no restriction
+    pub library_ids: Vec<i64>,    // empty = no restriction
+    pub all_libraries: bool,      // false: in any of them, true: in all
     pub search: String,           // FTS5; input is sanitized inside tracks()
 }   // derives Debug, Clone, Default, PartialEq, Serialize, Deserialize
 
