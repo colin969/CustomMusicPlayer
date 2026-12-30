@@ -18,6 +18,8 @@ pub enum Choice {
     Play(i64),
     EditTags,
     AddToQueue,
+    /// Without interrupting what is playing.
+    ReplaceQueue,
     AddToNewPlaylist,
     AddToPlaylist(i64),
     /// From the open playlist or the queue.

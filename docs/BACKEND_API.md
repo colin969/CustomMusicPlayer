@@ -206,6 +206,7 @@ impl Player {
     pub fn new(open: OpenOutput, seed: u64) -> Self;   // device opens on first play
     pub fn play_all(&mut self, Rc<Vec<TrackRow>>, first: Option<i64>); // replaces the queue
     pub fn skip_to(&mut self, id: i64);  pub fn play / toggle(&mut self);
+    pub fn replace(&mut self, Vec<TrackRow>); // new queue, the current track goes on
     pub fn add(&mut self, Vec<TrackRow>);  pub fn remove(&mut self, &[i64]);
     pub fn reorder(&mut self, Vec<i64>);  pub fn update(&mut self, Vec<TrackRow>);
     pub fn queue(&self) -> &[i64];  pub fn queued_tracks(&self) -> Rc<Vec<TrackRow>>; // play order

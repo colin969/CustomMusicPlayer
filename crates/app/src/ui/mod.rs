@@ -390,6 +390,17 @@ impl RootView {
         self.control(|player| player.play_all(tracks, None), cx);
     }
 
+    /// Queues only the selected tracks, without interrupting what is playing.
+    fn replace_queue(&mut self, cx: &mut Context<Self>) {
+        let tracks = self.selection();
+        self.status = match tracks.as_slice() {
+            [track] => format!("The queue is now “{}”", track.title),
+            _ => format!("The queue is now these {} tracks", tracks.len()),
+        }
+        .into();
+        self.control(|player| player.replace(tracks), cx);
+    }
+
     /// Play or play/pause button. With an empty queue it starts what the table
     /// shows, at the selected track.
     fn play_button(&mut self, command: impl FnOnce(&mut Player), cx: &mut Context<Self>) {
@@ -976,6 +987,7 @@ impl RootView {
         let mut entries = vec![Entry::new("Play", Choice::Play(id))];
         if self.source != Source::Queue {
             entries.push(Entry::new("Add to Queue", Choice::AddToQueue));
+            entries.push(Entry::new("Replace Queue", Choice::ReplaceQueue));
         }
         entries.extend([Entry::new("Edit Tags…", Choice::EditTags), Entry::Separator]);
         let open = self.manual_playlist();
@@ -1036,6 +1048,10 @@ impl RootView {
                 self.add_to_queue(&self.selected_ids(), cx);
                 Ok(())
             }
+            Choice::ReplaceQueue => {
+                self.replace_queue(cx);
+                Ok(())
+            }
             Choice::EditTags => {
                 self.edit_tags(cx);
                 Ok(())
@@ -1090,7 +1106,11 @@ impl RootView {
         }
         if !matches!(
             choice,
-            Choice::Play(_) | Choice::AddToQueue | Choice::EditTags | Choice::Cancel
+            Choice::Play(_)
+                | Choice::AddToQueue
+                | Choice::ReplaceQueue
+                | Choice::EditTags
+                | Choice::Cancel
         ) {
             self.refresh_playlists();
         }

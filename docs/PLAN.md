@@ -361,13 +361,16 @@ what changed.
 
 - The **play queue** is a temporary playlist of its own (user's choice,
   2026-12-30). Double-clicking a track anywhere but in the queue replaces it with
-  the list shown, starting at that track; playing several selected tracks (Enter
-  or the context menu) replaces it with just those. Changing the filter or view
-  does not touch it.
+  the list shown, starting at that track, so the music carries on; playing
+  several selected tracks (Enter or the context menu) replaces it with just
+  those. Changing the filter or view does not touch it.
 - In the queue view, double-clicking skips to that track. Tracks can be
   reordered and removed as in a manual playlist, and added from anywhere with
   Add to Queue or by dropping them on the queue. They go last; a track is only in
   the queue once.
+- Replace Queue makes the selected tracks the queue without starting them or
+  interrupting the current one. In the last 3 seconds of a track the next one is
+  already loaded, so that still plays first.
 - The current track plays on if it is removed; the one after it follows.
 - **Shuffle** = Fisher–Yates of the queue; the view shows the play order.
   Turning it off restores the original order. Repeat off/all/one.

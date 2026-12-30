@@ -196,6 +196,22 @@ impl Player {
         self.change_order(order);
     }
 
+    /// Makes these tracks the queue. What is playing goes on, and they follow;
+    /// if it is one of them, those after it do.
+    pub fn replace(&mut self, tracks: Vec<TrackRow>) {
+        self.pool = Rc::new(tracks);
+        self.rebuild_order();
+        // A preloaded track can't be taken back. Continue behind the current
+        // one after it.
+        if let Some(next) = &self.preloaded
+            && !self.queue.select(next.id)
+            && !self.detached
+            && self.queue.next().is_none()
+        {
+            self.queue.end();
+        }
+    }
+
     /// Takes tracks out of the queue. The current one plays on until its end.
     pub fn remove(&mut self, track_ids: &[i64]) {
         let gone: HashSet<i64> = track_ids.iter().copied().collect();
@@ -810,6 +826,45 @@ mod tests {
         p.add(tracks(&["b", "c"]));
         p.tick();
         assert_eq!(out.files(), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_replaced_queue_follows_the_current_track() {
+        let (mut p, _) = player(&["a", "b"]);
+        p.play();
+        p.replace(tracks(&["x", "y"]));
+        assert_eq!(now(&p), Some("a"));
+        p.next();
+        assert_eq!(now(&p), Some("x"));
+        p.next();
+        assert_eq!(now(&p), Some("y"));
+
+        // The current track is part of the new queue.
+        p.replace(tracks(&["x", "y", "z"]));
+        p.next();
+        assert_eq!(now(&p), Some("z"));
+
+        // When stopped, it only waits.
+        p.stop();
+        p.replace(tracks(&["b", "c"]));
+        assert_eq!((now(&p), p.state()), (None, PlaybackState::Stopped));
+        p.play();
+        assert_eq!(now(&p), Some("b"));
+    }
+
+    #[test]
+    fn replacing_the_queue_after_preloading_does_not_repeat_a_track() {
+        let (mut p, out) = player(&["a", "b"]);
+        p.play();
+        out.elapsed.set(p.duration() - Duration::from_secs(1));
+        p.tick();
+        assert_eq!(out.files().len(), 2);
+        p.replace(tracks(&["a", "x"]));
+        out.finish_track();
+        p.tick();
+        assert_eq!(now(&p), Some("b"));
+        p.next();
+        assert_eq!(now(&p), Some("x"));
     }
 
     #[test]

@@ -96,7 +96,7 @@ fn editing_one_track_saves_it_to_the_file_and_the_table() {
     let (mut ui, dir) = with_files(3);
     ui.right_click(X, track_y(1));
     ui.screenshot("track-menu");
-    ui.click(X + 30.0, entry_y(track_y(1), 2)); // Edit Tags…
+    ui.click(X + 30.0, entry_y(track_y(1), 3)); // Edit Tags…
     ui.enter_dialog();
     ui.screenshot("tag-editor");
 
@@ -230,7 +230,7 @@ fn playlists_are_created_named_reordered_and_deleted() {
     let mut ui = Harness::new(library(), Theme::light());
     ui.key("ctrl-a");
     ui.right_click(X, track_y(0));
-    ui.click(X + 30.0, entry_y(track_y(0), 3) + 7.0); // Add to New Playlist
+    ui.click(X + 30.0, entry_y(track_y(0), 4) + 7.0); // Add to New Playlist
     ui.type_text("Late Night");
     ui.key("enter");
     let playlist = ui.read(|r| r.playlists()[0].clone());
@@ -243,7 +243,7 @@ fn playlists_are_created_named_reordered_and_deleted() {
     // Move the second track up.
     ui.right_click(X, flat_y(1));
     ui.screenshot("playlist-menu");
-    ui.click(X + 30.0, entry_y(flat_y(1), 3) + 7.0);
+    ui.click(X + 30.0, entry_y(flat_y(1), 4) + 7.0);
     assert_eq!(titles(&ui)[..2], ["Alpha 2", "Alpha 1"]);
     // Playback stays within the playlist and its order.
     ui.double_click(X, flat_y(0));
@@ -252,7 +252,7 @@ fn playlists_are_created_named_reordered_and_deleted() {
     assert_eq!(playing.as_deref(), Some("Alpha 1"));
     // Remove it.
     ui.right_click(X, flat_y(0));
-    ui.click(X + 30.0, entry_y(flat_y(0), 5) + 7.0);
+    ui.click(X + 30.0, entry_y(flat_y(0), 6) + 7.0);
     assert_eq!(titles(&ui).len(), 4);
     ui.screenshot("playlist");
 
@@ -981,6 +981,16 @@ fn the_queue_is_shown_changed_and_skipped_through() {
     ui.click(60.0, queue_y(2));
     assert_eq!(titles(&ui), ["Beta 1", "Beta 2"]);
     assert_eq!(now(&ui).as_deref(), Some("Beta 2"));
+
+    // Replacing it lets the current track finish.
+    ui.click(60.0, queue_y(2));
+    ui.click(X, track_y(0));
+    ui.click_with(X, track_y(1), Modifiers::shift());
+    ui.right_click(X, track_y(0));
+    ui.click(X + 30.0, entry_y(track_y(0), 2)); // Replace Queue
+    assert_eq!(now(&ui).as_deref(), Some("Beta 2"));
+    let ids = ui.read(|r| r.tracks().iter().map(|t| t.id).collect::<Vec<_>>());
+    assert_eq!(ui.read(|r| r.player().queue().to_vec()), ids[..2]);
 }
 
 #[test]
