@@ -103,7 +103,7 @@ pub fn render(
         .h(px(TRANSPORT_HEIGHT))
         .w_full()
         .px(px(8.0))
-        .border_b_1()
+        .border_t_1()
         .border_color(rgb(theme.gridline.value()))
         .child(buttons)
         .child(div().flex_1().child(slider::render(

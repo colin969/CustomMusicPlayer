@@ -98,8 +98,9 @@ pub fn create_manual(db: &Db, name: &str) -> anyhow::Result<i64> {
     let conn = db.lock();
     let now = now_millis();
     conn.execute(
-        "INSERT INTO playlists (name, kind, filter_json, created_at, updated_at) \
-         VALUES (?1, 'manual', NULL, ?2, ?3)",
+        "INSERT INTO playlists (name, kind, filter_json, created_at, updated_at, position) \
+         VALUES (?1, 'manual', NULL, ?2, ?3, \
+                 (SELECT COALESCE(MAX(position), 0) + 1 FROM playlists))",
         params![name, now, now],
     )
     .with_context(|| format!("failed to create manual playlist {name:?}"))?;
@@ -113,20 +114,21 @@ pub fn create_dynamic(db: &Db, name: &str, filter: &query::FilterState) -> anyho
     let conn = db.lock();
     let now = now_millis();
     conn.execute(
-        "INSERT INTO playlists (name, kind, filter_json, created_at, updated_at) \
-         VALUES (?1, 'dynamic', ?2, ?3, ?4)",
+        "INSERT INTO playlists (name, kind, filter_json, created_at, updated_at, position) \
+         VALUES (?1, 'dynamic', ?2, ?3, ?4, \
+                 (SELECT COALESCE(MAX(position), 0) + 1 FROM playlists))",
         params![name, filter_json, now, now],
     )
     .with_context(|| format!("failed to create dynamic playlist {name:?}"))?;
     Ok(conn.last_insert_rowid())
 }
 
-/// Lists every playlist ordered by name (case-insensitive).
+/// Lists every playlist in the user's order; new ones come last.
 pub fn list(db: &Db) -> anyhow::Result<Vec<Playlist>> {
     let conn = db.lock();
     let mut stmt = conn.prepare(
         "SELECT id, name, kind, filter_json, created_at, updated_at \
-         FROM playlists ORDER BY name COLLATE NOCASE, id",
+         FROM playlists ORDER BY position, name COLLATE NOCASE, id",
     )?;
     let rows = stmt.query_map([], raw_from_row)?;
     let mut out = Vec::new();
@@ -134,6 +136,29 @@ pub fn list(db: &Db) -> anyhow::Result<Vec<Playlist>> {
         out.push(raw?.into_playlist()?);
     }
     Ok(out)
+}
+
+/// Saves the order of the playlists themselves.
+pub fn arrange(db: &Db, ids: &[i64]) -> anyhow::Result<()> {
+    let conn = db.lock();
+    let tx = conn.unchecked_transaction()?;
+    for (position, id) in ids.iter().enumerate() {
+        tx.execute(
+            "UPDATE playlists SET position = ?2 WHERE id = ?1",
+            params![id, position as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// `order` with the `moving` ids taken out and put back, together and in their
+/// old order, in front of what was at index `to`.
+pub fn move_to(order: &[i64], moving: &[i64], to: usize) -> Vec<i64> {
+    let to = to.min(order.len());
+    let (block, rest): (Vec<i64>, Vec<i64>) = order.iter().partition(|id| moving.contains(id));
+    let to = to - order[..to].iter().filter(|id| moving.contains(id)).count();
+    [&rest[..to], &block, &rest[to..]].concat()
 }
 
 /// Renames a playlist and bumps its `updated_at` timestamp.
@@ -489,6 +514,30 @@ mod tests {
         let tmp = TempDb::new()?;
         let db = tmp.db();
         assert!(resolve(db, 999).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_move_together() {
+        let order = [1, 2, 3, 4, 5];
+        assert_eq!(move_to(&order, &[2, 4], 0), [2, 4, 1, 3, 5]);
+        assert_eq!(move_to(&order, &[2, 4], 5), [1, 3, 5, 2, 4]);
+        assert_eq!(move_to(&order, &[2, 4], 3), [1, 3, 2, 4, 5]);
+        // Dropped onto itself.
+        assert_eq!(move_to(&order, &[2], 1), order);
+        assert_eq!(move_to(&order, &[2], 2), order);
+    }
+
+    #[test]
+    fn playlists_can_be_arranged_and_new_ones_come_last() -> anyhow::Result<()> {
+        let tmp = TempDb::new()?;
+        let db = tmp.db();
+        let b = create_manual(db, "B")?;
+        let a = create_dynamic(db, "A", &Default::default())?;
+        arrange(db, &[a, b])?;
+        let c = create_manual(db, "0")?;
+        let ids: Vec<i64> = list(db)?.iter().map(|playlist| playlist.id).collect();
+        assert_eq!(ids, [a, b, c]);
         Ok(())
     }
 }

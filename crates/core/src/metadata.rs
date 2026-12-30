@@ -5,12 +5,13 @@
 //! vectors via [`split_multi`].
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::picture::{Picture, PictureType};
-use lofty::tag::{Accessor, ItemKey, Tag};
+use lofty::tag::{Accessor, ItemKey, Tag, TagItem};
 
 const MULTI_SEPARATOR: &str = "; ";
 
@@ -142,6 +143,100 @@ pub fn split_multi(s: &str) -> Vec<String> {
 /// crash cannot leave a damaged file, and a track being played (which keeps
 /// the old file open) is not disturbed.
 pub fn write(path: &Path, edits: &TagEdits) -> anyhow::Result<()> {
+    change(path, |tag| apply_edits(tag, edits))
+}
+
+/// Former content of some fields of a file, to undo an edit exactly: also
+/// what [`TrackMetadata`] does not show, such as a full date behind the year.
+#[derive(Debug, Clone)]
+pub struct TagBackup {
+    fields: Vec<(ItemKey, Vec<TagItem>)>,
+    pictures: Option<Arc<Vec<Picture>>>,
+}
+
+impl TagBackup {
+    /// Shares the covers with `other` if they are the same, which is usual
+    /// within an album.
+    pub fn share_pictures(&mut self, other: &TagBackup) {
+        if self.pictures == other.pictures {
+            self.pictures = other.pictures.clone();
+        }
+    }
+}
+
+/// Like [`write`], and returns what it replaced.
+pub fn write_with_backup(path: &Path, edits: &TagEdits) -> anyhow::Result<TagBackup> {
+    let mut keys = Vec::new();
+    let mut touch = |edited: bool, of: &[ItemKey]| {
+        if edited {
+            keys.extend_from_slice(of);
+        }
+    };
+    touch(edits.title.is_some(), &[ItemKey::TrackTitle]);
+    touch(edits.artists.is_some(), &[ItemKey::TrackArtist]);
+    touch(edits.album.is_some(), &[ItemKey::AlbumTitle]);
+    touch(edits.album_artists.is_some(), &[ItemKey::AlbumArtist]);
+    touch(edits.composers.is_some(), &[ItemKey::Composer]);
+    touch(edits.performers.is_some(), &[ItemKey::Performer]);
+    touch(edits.genre.is_some(), &[ItemKey::Genre]);
+    touch(edits.comment.is_some(), &[ItemKey::Comment]);
+    touch(
+        edits.year.is_some(),
+        &[ItemKey::Year, ItemKey::RecordingDate],
+    );
+    // One item may hold both, like "3/12".
+    touch(
+        edits.track_number.is_some() || edits.total_tracks.is_some(),
+        &[ItemKey::TrackNumber, ItemKey::TrackTotal],
+    );
+    touch(
+        edits.disc_number.is_some() || edits.total_discs.is_some(),
+        &[ItemKey::DiscNumber, ItemKey::DiscTotal],
+    );
+    let mut backup = None;
+    change(path, |tag| {
+        backup = Some(back_up(tag, &keys, edits.cover.is_some()));
+        apply_edits(tag, edits)
+    })?;
+    backup.context("nothing was written")
+}
+
+/// Puts the backed up fields back, and returns what it replaced.
+pub fn restore(path: &Path, backup: &TagBackup) -> anyhow::Result<TagBackup> {
+    let keys: Vec<ItemKey> = backup.fields.iter().map(|(key, _)| *key).collect();
+    let mut replaced = None;
+    change(path, |tag| {
+        replaced = Some(back_up(tag, &keys, backup.pictures.is_some()));
+        for (key, items) in &backup.fields {
+            tag.remove_key(*key);
+            for item in items {
+                tag.push(item.clone());
+            }
+        }
+        if let Some(pictures) = &backup.pictures {
+            while !tag.pictures().is_empty() {
+                tag.remove_picture(0);
+            }
+            for picture in pictures.iter() {
+                tag.push_picture(picture.clone());
+            }
+        }
+        Ok(())
+    })?;
+    replaced.context("nothing was written")
+}
+
+fn back_up(tag: &Tag, keys: &[ItemKey], pictures: bool) -> TagBackup {
+    TagBackup {
+        fields: keys
+            .iter()
+            .map(|key| (*key, tag.get_items(*key).cloned().collect()))
+            .collect(),
+        pictures: pictures.then(|| Arc::new(tag.pictures().to_vec())),
+    }
+}
+
+fn change(path: &Path, edit: impl FnOnce(&mut Tag) -> anyhow::Result<()>) -> anyhow::Result<()> {
     let tag_context = || format!("failed to write metadata to {}", path.display());
     let permissions = std::fs::metadata(path)
         .with_context(tag_context)?
@@ -163,7 +258,7 @@ pub fn write(path: &Path, edits: &TagEdits) -> anyhow::Result<()> {
     let tag = tagged_file
         .tag_mut(tag_type)
         .context("failed to prepare tag for writing")?;
-    apply_edits(tag, edits)?;
+    edit(tag)?;
 
     let name = path.file_name().context("not a file path")?;
     let copy = path.with_file_name(format!(".{}.cmp-tmp", name.to_string_lossy()));

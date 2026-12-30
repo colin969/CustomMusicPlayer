@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Custom Music Player
+GenericName=Music Player
+Comment=Play and organise your music library
+Exec=@EXEC@
+Icon=custom-music-player
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=custom-music-player

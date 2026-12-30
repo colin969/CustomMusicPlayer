@@ -53,6 +53,21 @@ pub enum Command {
 }
 
 impl Command {
+    /// Shown beside the label.
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Command::Quit => "Ctrl+Q",
+            Command::RescanLibrary => "F5",
+            Command::Undo => "Ctrl+Z",
+            Command::Redo => "Ctrl+Shift+Z",
+            Command::SelectAll => "Ctrl+A",
+            Command::EditTags => "Alt+Enter",
+            Command::Preferences => "Ctrl+,",
+            Command::PlayPause => "Space",
+            _ => "",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Command::AddFolder => "Add Music Folder…",

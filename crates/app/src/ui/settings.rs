@@ -11,7 +11,7 @@ use gpui::{
 use super::keys::{Confirm, Dismiss, FocusNext, FocusPrevious};
 use super::text_input::TextInput;
 use super::widgets::{button, labelled_check};
-use super::{FONT_FAMILY, RootView};
+use super::{APP_ID, FONT_FAMILY, RootView};
 use crate::theme::Theme;
 
 pub const WIDTH: f32 = 520.0;
@@ -41,6 +41,7 @@ pub fn open(root: Entity<RootView>, cx: &mut App) {
             ..Default::default()
         }),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        app_id: Some(APP_ID.into()),
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {

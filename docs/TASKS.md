@@ -34,7 +34,8 @@ For any UI task (T14–T22) and at the integration stage:
 Checklist (derived from the reference):
 
 - Menu bar: File / Edit / View / Playback / Library / Help.
-- Transport bar with controls + seek slider + output dropdown.
+- Transport bar with controls + seek slider, directly above the status bar (the
+  user's choice; foobar has it at the top). No output dropdown yet.
 - Left sidebar: Artist facet, Album facet, playlists/library filter, bottom-left
   art panel.
 - Main track table grouped by album with art thumbnails; column order
@@ -171,14 +172,9 @@ List new ones here.
 
 ### Deferred
 
-- Output device dropdown (in the reference's transport bar): the engine only
-  opens the default device. Needs device listing in `core::engine` first.
-- Crossfade: the config fields exist, but the engine does not crossfade, so
-  the Preferences window does not offer it.
-- Drag and drop into playlists: tracks are added with the context menu.
-- File > Undo/Redo and Help > About are still stubs (T26).
 - A field stored as separate entries is shown joined with `; ` in the tag
   editor, and becomes one entry when it is edited (PLAN.md §5.2).
+- For other postponed features see "Out of scope for now" in Phase E.
 
 ### ✅ T14 — App shell
 - Menu bar (File/Edit/View/Playback/Library/Help) via `cx.set_menus` + actions;
@@ -238,27 +234,91 @@ List new ones here.
 
 ## Phase E — Integration + QA
 
-### T23 — Rescan & reconcile end-to-end
-- Wire T07 into UI (Library > Rescan); expose external-change handling and
-  metadata migration on album-key change.
-- Verify: tests for changed/moved/retagged files against a temp tree; manual
-  rescan updates the UI in place.
+Scope revised with the user on 2026-12-30, after Phase D. General search moved
+to "Out of scope for now" below; drag and drop took its place as T24.
 
-### T24 — Search (FTS)
-- Wire FTS5 `track_search` into `FilterState.search` + a search box; rank and
-  show results in the table.
-- Verify: tests — title/artist/album/composer matches; manual search filters
-  live.
+### ✅ T23 — Rescan: moved files
+Rescan itself (F5, changed/deleted/retagged files, album settings surviving a
+retag) was finished in T20–T22.
+- A file that was moved or renamed keeps its track: playlists, volume offset and
+  album. Match a missing track to a new file only if it is certain (same size,
+  duration and tags, and exactly one candidate); otherwise treat it as new.
+- Verify: core tests for a moved file, a renamed folder, a copy (stays a second
+  track) and two identical files; UI test that F5 updates the table in place.
 
-### T25 — Visual QA passes (full)
-- Run Visual QA against the complete build for both light and dark
-  themes; resolve all layout deviations.
-- Verify: QA report lists no critical deviations from the reference.
+### ✅ T24 — Drag and drop
+- Drag the selected tracks onto a manual playlist in the sidebar to add them.
+  The playlist under the pointer is highlighted; dynamic playlists do not accept
+  drops.
+- Drag tracks inside an open manual playlist to reorder them, with a line
+  showing where they will land. A multi-selection moves as one block. The list
+  scrolls when dragging near its top or bottom edge.
+- Drag playlists in the sidebar to change their order. The order is saved (new
+  migration). This applies to both kinds: only the *contents* of a dynamic
+  playlist cannot be reordered.
+- Dragging an unselected track drags just that track. Escape cancels. The Move
+  Up / Move Down menu entries stay.
+- Verify: core tests for playlist order; UI tests for each kind of drop, for a
+  refused drop on a dynamic playlist, and that a plain click still selects.
 
-### T26 — Polish
-- Key bindings + menu completeness; keyboard navigation; dark-theme QA; empty
-  states (no library); startup without a config file.
-- Verify: manual pass + final Visual QA run.
+### ✅ T25 — Undo for tag edits
+- Edit > Undo / Redo revert and repeat changes made with the tag editor: tags,
+  covers, volume offsets and libraries, one step per OK/Apply, until the app
+  closes.
+- A file changed by something else since the edit is skipped and reported, never
+  overwritten. The menu entries are disabled when there is nothing to do.
+- Verify: core tests (tags and cover restored, changed file skipped); UI test
+  with ctrl-z / ctrl-shift-z, which in a text field must not undo tag edits.
+
+### ✅ T26 — Keyboard and polish
+- Track list: arrows, page up/down, home/end (shift extends the selection),
+  enter plays, delete removes from an open manual playlist. The view follows.
+- About window (name, version, licences of the bundled font and libraries).
+- Desktop launcher and icon: a `.desktop` file, an icon and an install script
+  for the current user.
+- Verify: UI tests for the keys; the launcher starts the release build.
+
+### ✅ T27 — Large library
+- Generate a library of about 20,000 tracks and measure startup, filtering,
+  scrolling, selecting everything and an unchanged rescan. Set targets from the
+  first measurement, and fix what is noticeably slow.
+- Verify: numbers recorded in this file.
+
+Measured 2026-12-30 with 20,000 files, 1,600 albums, 300 artists: release build,
+files in memory (`/tmp`), so a first scan of a real disk takes longer. The test
+fails if a target is missed:
+`cargo test --release -p app --test large -- --ignored --nocapture`
+
+| Step | Time | Target |
+|---|---|---|
+| First scan | 34 s | 60 s |
+| Rescan, nothing changed | 0.31 s | 2 s |
+| Open the window | 0.37 s | 1 s |
+| Filter by an artist | 60 ms | 200 ms |
+| Show everything again | 175 ms | 300 ms |
+| One scroll step | 9 ms | 16 ms |
+| Select all / jump to the end | 7 / 22 ms | 100 ms |
+| One arrow key | 4 ms | 32 ms |
+
+### ✅ T28 — Visual QA (full)
+- Every view in both themes against docs/reference/, including dialogs, menus,
+  drag feedback and small window sizes.
+- Verify: no critical deviations.
+
+`every_view_in_both_themes` in `crates/app/tests/editing.rs` takes the pictures
+(`target/ui-shots/qa-*.png`). Found and fixed: the cover panel squeezed the
+artist and album lists in low windows, and the playing track was hard to read
+when selected in the dark theme. The window is now at least 900x600.
+Known differences from foobar: no spectrum display or output device list, and
+"All (N)" counts tracks rather than artists or albums.
+
+### Out of scope for now
+Decided by the user on 2026-12-30:
+- **General search box**: the user is considering a different, power-user
+  approach. The backend (`FilterState.search`, whole words only) stays unused.
+- **Crossfade**: only if the user asks. The config field stays, without a UI.
+- **Media keys / desktop playback controls**: not needed.
+- **Output device dropdown**: later.
 
 ---
 
@@ -272,7 +332,7 @@ T06 → T07
 T09 → T12 → T13
 T11 → T12
 T04/T08 → T14 → (T15..T22)
-T22 → T23 → T24 → T25 → T26
+T22 → T23 → T24 → T25 → T26 → T27 → T28
 ```
 
-Visual QA runs after each of T14–T22 and again at T25/T26.
+Visual QA runs after each of T14–T22 and again at T28.

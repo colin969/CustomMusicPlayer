@@ -7,12 +7,14 @@ use std::sync::Arc;
 use core::playlists::{Playlist, PlaylistKind};
 use core::query::{AlbumFacet, ArtistFacet, FilterState};
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, InteractiveElement, IntoElement, ListAlignment,
-    ListState, MouseButton, MouseDownEvent, ObjectFit, ParentElement, RenderImage, Stateful,
-    StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window, div, img, list, px, rgb,
+    App, AppContext, ClickEvent, Context, Div, DragMoveEvent, Entity, InteractiveElement,
+    IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
+    RenderImage, Stateful, StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window,
+    div, img, list, px, rgb,
 };
 
 use super::RootView;
+use super::drag::{DraggedPlaylist, DraggedTracks, Ghost};
 use super::keys::{Confirm, Dismiss};
 use super::text_input::TextInput;
 use super::widgets::check_box;
@@ -25,6 +27,8 @@ const HEADER_HEIGHT: f32 = 22.0;
 const SECTION_PADDING: f32 = 8.0;
 const MAX_PLAYLIST_ROWS: f32 = 5.0;
 const MAX_LIBRARY_ROWS: f32 = 6.0;
+/// The artist and album lists keep this many rows; the cover shrinks instead.
+const MIN_FACET_ROWS: f32 = 3.0;
 const ROW_GAP: f32 = 6.0;
 const LIST_OVERDRAW: f32 = 160.0;
 
@@ -69,6 +73,8 @@ pub(super) struct Playlists<'a> {
     pub list: &'a [Playlist],
     pub open: Option<i64>,
     pub renaming: Option<(i64, Entity<TextInput>)>,
+    /// Where a dragged playlist would land: next to which one, and if below.
+    pub drop_line: Option<(i64, bool)>,
 }
 
 /// Persistent sidebar state: the facet row models and their virtualized list
@@ -283,6 +289,7 @@ fn render_playlists(
         }
         let mut row = div()
             .id(("playlist-row", ix))
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -304,6 +311,41 @@ fn render_playlists(
         } else {
             row.hover(move |style| style.bg(hover))
         };
+        if let Some((_, below)) = playlists.drop_line.filter(|(target, _)| *target == id) {
+            let mark = div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(px(2.0))
+                .bg(rgb(theme.accent.value()));
+            row = row.child(if below { mark.bottom_0() } else { mark.top_0() });
+        }
+        if playlist.kind == PlaylistKind::Manual {
+            let target = rgb(theme.selection.value());
+            row =
+                row.drag_over::<DraggedTracks>(move |style, _, _, _| style.bg(target))
+                    .on_drop(cx.listener(move |root, _: &DraggedTracks, _, cx| {
+                        root.drop_on_playlist(id, cx)
+                    }));
+        }
+        let name = playlist.name.clone();
+        let weak = cx.weak_entity();
+        row = row
+            .on_drag(DraggedPlaylist(id), move |_, offset, _, cx| {
+                weak.update(cx, |root, cx| root.follow_drag(cx)).ok();
+                cx.new(|_| Ghost::new(name.clone(), offset))
+            })
+            .on_drag_move(cx.listener(
+                move |root, event: &DragMoveEvent<DraggedPlaylist>, _, cx| {
+                    let pointer = event.event.position;
+                    if event.bounds.contains(&pointer) {
+                        root.drag_over_playlist(id, pointer.y > event.bounds.center().y, cx)
+                    }
+                },
+            ))
+            .on_drop(cx.listener(|root, dragged: &DraggedPlaylist, _, cx| {
+                root.drop_playlist(dragged.0, cx)
+            }));
         rows = rows.child(
             row.on_click(
                 cx.listener(move |root, _: &ClickEvent, _, cx| root.toggle_playlist(id, cx)),
@@ -342,11 +384,14 @@ fn render_playlists(
 }
 
 /// Square panel at the bottom showing the cover of the playing track, or of
-/// the selected one when nothing plays.
+/// the selected one when nothing plays. Smaller if there is not enough room.
 fn render_cover_panel(theme: &Theme, cover: Option<Arc<RenderImage>>) -> impl IntoElement {
     let panel = div()
-        .flex_none()
-        .size(px(SIDEBAR_WIDTH))
+        .flex_shrink(1.0)
+        .w_full()
+        .h(px(SIDEBAR_WIDTH))
+        .min_h(px(0.0))
+        .overflow_hidden()
         .border_t_1()
         .border_color(rgb(theme.gridline.value()))
         .bg(rgb(theme.list_bg.value()));
@@ -392,7 +437,7 @@ fn render_facet_section(
         .flex()
         .flex_col()
         .flex_1()
-        .min_h(px(0.0))
+        .min_h(px(HEADER_HEIGHT + theme.row_height * MIN_FACET_ROWS))
         .child(section_header(theme, title));
     if border_top {
         section = section

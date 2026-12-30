@@ -124,6 +124,7 @@ pub fn render_backdrop(cx: &mut Context<RootView>) -> impl IntoElement {
 pub fn render_dropdown(
     theme: &Theme,
     menu_ix: usize,
+    enabled: impl Fn(Command) -> bool,
     cx: &mut Context<RootView>,
 ) -> impl IntoElement {
     let sections = menu::sections();
@@ -140,7 +141,7 @@ pub fn render_dropdown(
         .absolute()
         .top(px(MENU_BAR_HEIGHT))
         .left(px(left))
-        .w(px(210.0))
+        .w(px(240.0))
         .flex()
         .flex_col()
         .py(px(3.0))
@@ -162,7 +163,7 @@ pub fn render_dropdown(
                 );
             }
             Entry::Command(cmd) => {
-                dropdown = dropdown.child(render_entry(theme, entry_ix, *cmd, cx));
+                dropdown = dropdown.child(render_entry(theme, entry_ix, *cmd, enabled(*cmd), cx));
             }
         }
     }
@@ -174,17 +175,24 @@ fn render_entry(
     theme: &Theme,
     entry_ix: usize,
     cmd: Command,
+    enabled: bool,
     cx: &mut Context<RootView>,
 ) -> impl IntoElement {
     let hover = theme.hover;
     let row_height = theme.row_height;
-    div()
+    let entry = div()
         .id(("menu-entry", entry_ix))
         .flex()
         .items_center()
+        .justify_between()
         .h(px(row_height))
         .px(px(8.0))
         .child(cmd.label())
+        .child(div().opacity(0.6).child(cmd.shortcut()));
+    if !enabled {
+        return entry.opacity(0.45);
+    }
+    entry
         .hover(move |style| style.bg(rgb(hover.value())))
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.open_menu = None;

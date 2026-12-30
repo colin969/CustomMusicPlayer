@@ -120,8 +120,6 @@ pub fn render(
         .px(px(8.0))
         .gap(px(12.0))
         .bg(rgb(theme.chrome_bg.value()))
-        .border_t_1()
-        .border_color(rgb(theme.gridline.value()))
         .child(
             lines(
                 format!("{} items", status.item_count),

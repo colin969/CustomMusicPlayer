@@ -56,6 +56,10 @@ Never test against the desktop session or the real library
      for layout.
    - A known defect you are not fixing now gets an `#[ignore = "..."]`d test and
      an entry under "Open defects" in docs/TASKS.md.
+   - `drag_hold` / `drop_at` drag with the button held, for pictures of the
+     feedback; `Harness::sized` opens a window of another size.
+   - `tests/large.rs` measures a 20,000-track library; ignored by default, run
+     it in release (see T27 in docs/TASKS.md).
    - The first build compiles GPUI's test features (a few minutes).
 2. **Real binary** — `scripts/sandbox-shot.sh [out.png] [delay]`. Runs `app` in
    an invisible `kwin_wayland --virtual` with throwaway XDG dirs, screenshots it
@@ -71,6 +75,13 @@ images in `target/ui-shots/`, not the repo root.
 
 Not installed: ImageMagick, `grim`, `wtype`, `ydotool`, `cage`, `weston`,
 `Xvfb`. Nothing above needs them.
+
+## Installing
+
+`scripts/install.sh` builds the release version and installs program, icon and
+menu entry for the current user; `--uninstall` removes them. To test it, point
+`HOME` and `XDG_DATA_HOME` at a temporary folder (and keep `CARGO_HOME` and
+`RUSTUP_HOME`).
 
 ## Agents and models
 

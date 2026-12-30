@@ -20,7 +20,7 @@ use super::keys::{Confirm, Dismiss, FocusNext, FocusPrevious};
 use super::status_bar::format_time;
 use super::text_input::TextInput;
 use super::widgets::{Check, button, labelled_check};
-use super::{FONT_FAMILY, RootView, art};
+use super::{APP_ID, FONT_FAMILY, RootView, art};
 use crate::theme::Theme;
 
 pub const WIDTH: f32 = 560.0;
@@ -310,6 +310,7 @@ pub fn open(root: WeakEntity<RootView>, db: Db, tracks: &[TrackRow], cx: &mut Ap
             ..Default::default()
         }),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        app_id: Some(APP_ID.into()),
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
@@ -459,14 +460,19 @@ impl TagEditor {
         let saving = cx
             .background_executor()
             .spawn(async move { edit::apply(&db, &edits, &app) });
+        let root = self.root.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = saving.await;
+            // First, because the editor may have been closed meanwhile.
+            let result = result.map(|outcome| {
+                if let Some(step) = outcome.step {
+                    root.update(cx, |root, _| root.can_undo(step)).ok();
+                }
+                outcome.errors
+            });
+            root.update(cx, |root, cx| root.library_changed(cx)).ok();
             this.update_in(cx, |editor, window, cx| {
                 editor.busy = false;
-                editor
-                    .root
-                    .update(cx, |root, cx| root.library_changed(cx))
-                    .ok();
                 match result {
                     Ok(errors) if errors.is_empty() => {
                         editor.renumber = false;

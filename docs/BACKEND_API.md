@@ -33,6 +33,7 @@ pub struct FilterState {
 }   // derives Debug, Clone, Default, PartialEq, Serialize, Deserialize
 
 pub fn tracks(db: &Db, filter: &FilterState) -> anyhow::Result<Vec<TrackRow>>;
+pub fn count(db: &Db, filter: &FilterState) -> anyhow::Result<usize>; // without loading them
 pub fn artists(db: &Db, filter: &FilterState) -> anyhow::Result<Vec<ArtistFacet>>;
 pub fn albums(db: &Db, filter: &FilterState) -> anyhow::Result<Vec<AlbumFacet>>;
 ```
@@ -80,11 +81,19 @@ total_discs: Option<Option<_>>` and `cover: Option<Option<Vec<u8>>>`, where
 ```rust
 pub struct TrackEdit { track_id, path, tags: TagEdits }
 pub struct LibraryEdits { track_gain_db, album_gain_db: Option<Option<f64>>, libraries: Vec<(i64, bool)> }
-pub fn apply(db, &[TrackEdit], &LibraryEdits) -> anyhow::Result<Vec<String>>; // one message per failed file
+pub fn apply(db, &[TrackEdit], &LibraryEdits) -> anyhow::Result<Outcome>;
+pub fn undo(db, &Step) -> anyhow::Result<Outcome>;
+pub struct Outcome { errors: Vec<String>, step: Option<Step> } // one message per failed file
 ```
 
 Writes the files, then updates the library the way a scan would. Blocking: call
-it in the background, then `RootView::library_changed`.
+it in the background, then `RootView::library_changed`. Only one change runs at
+a time.
+
+`Outcome.step` takes the change back when passed to `undo`, whose own step does
+it again. Tags are restored from a backup of the edited fields (`TagBackup` in
+`core::metadata`), covers included. A file whose time or size changed since is
+skipped and reported. Steps live in memory only.
 
 ## Scan — `core::scan`
 
@@ -98,9 +107,12 @@ pub const AUDIO_EXTENSIONS: &[&str]; // flac mp3 ogg opus m4a aac wav ape wv
 `ScanEvent` variants: `Started{total}`, `Progress{scanned,total,path}`, `Added
 {path}`, `Updated{path}`, `Missing{path}`, `Failed{path,error}`,
 `Finished{stats}`.
-`ScanStats { added, updated, unchanged, missing, failed }`. Unreadable files are
+`ScanStats { added, updated, unchanged, missing, moved, failed }`. Unreadable files are
 counted in `failed` and skipped. `scan` locks the DB per file, so queries work
 while it runs.
+
+A new file becomes an existing track whose file is gone (`moved`) if size,
+duration and tags are the same and there is exactly one candidate on both sides.
 
 Tracks outside `roots` are marked missing, so do not scan with an empty list.
 An album whose tracks were all retagged keeps its id, gain and libraries; a
@@ -120,7 +132,9 @@ pub fn add_tracks(db, playlist_id, &[i64]) -> anyhow::Result<()>;
 pub fn remove_track(db, playlist_id, track_id) -> anyhow::Result<()>;
 pub fn resolve(db, playlist_id) -> anyhow::Result<Vec<i64>>; // manual order / dynamic re-query
 pub fn tracks_of(db, &Playlist) -> anyhow::Result<Vec<TrackRow>>;
-pub fn set_order(db, playlist_id, &[i64]) -> anyhow::Result<()>;
+pub fn set_order(db, playlist_id, &[i64]) -> anyhow::Result<()>;   // tracks in a manual playlist
+pub fn arrange(db, &[i64]) -> anyhow::Result<()>;                  // the playlists themselves
+pub fn move_to(order: &[i64], moving: &[i64], to: usize) -> Vec<i64>; // for drops
 ```
 
 ## Queue (pure logic) — `core::queue`
@@ -232,7 +246,7 @@ pub struct PlaybackConfig { pub gapless_enabled: bool, pub crossfade_ms: u64 }
 `tracks::{find_by_id, find_by_path, insert, update, set_gain, mark_missing,
 artists_for}` · `albums::{find_or_create(AlbumUpsert), by_id, by_key, rename, set_gain,
 set_libraries, album_artists, libraries_for}` · `artists::find_or_create` ·
-`libraries::{find_or_create, list, rename, delete}`. `AlbumUpsert`/`TrackUpsert` mirror the
+`libraries::{find_or_create, list, default_id, rename, delete}`. `AlbumUpsert`/`TrackUpsert` mirror the
 tables; `TrackUpsert.track_artists: Vec<(role, name)>` where role ∈
 `"artist"|"composer"|"performer"`. All take `&Connection`.
 

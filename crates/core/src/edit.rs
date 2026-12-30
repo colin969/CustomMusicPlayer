@@ -1,10 +1,15 @@
-//! Applies tag editor changes: files first, then the database.
+//! Applies tag editor changes, and takes them back: files first, then the
+//! database.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use rusqlite::Connection;
 
 use crate::db::Db;
 use crate::db::dao::{albums, libraries, tracks};
-use crate::metadata::{self, TagEdits};
+use crate::metadata::{self, TagBackup, TagEdits};
 use crate::scan::{self, ScannedFile};
 
 /// The edit for one track.
@@ -26,45 +31,196 @@ pub struct LibraryEdits {
     pub libraries: Vec<(i64, bool)>,
 }
 
-/// Writes the edits. A file that cannot be written does not stop the others;
-/// the returned messages say what went wrong.
-pub fn apply(db: &Db, edits: &[TrackEdit], app: &LibraryEdits) -> anyhow::Result<Vec<String>> {
-    let mut errors = Vec::new();
-    let mut written: Vec<(i64, &Path, ScannedFile)> = Vec::new();
-    for edit in edits {
-        if edit.tags == TagEdits::default() {
-            continue;
+/// What [`apply`], [`undo`] or [`redo`](undo) did.
+#[derive(Debug)]
+pub struct Outcome {
+    /// What went wrong, one message per file. The other files are done.
+    pub errors: Vec<String>,
+    /// Pass to [`undo`] to take it back. `None` if nothing was changed.
+    pub step: Option<Step>,
+}
+
+/// The state before a change, for undoing it. Undoing returns the opposite
+/// step, for redoing it.
+#[derive(Debug)]
+pub struct Step {
+    tracks: Vec<Before>,
+    /// Settings of the albums the tracks were moved into: other tracks may
+    /// have been there already.
+    albums: Vec<(i64, AlbumSettings)>,
+}
+
+/// Volume offset and libraries.
+type AlbumSettings = (Option<f64>, Vec<i64>);
+
+/// Two changes must not rewrite the same file at once.
+static BUSY: Mutex<()> = Mutex::new(());
+
+fn wait_for_turn() -> MutexGuard<'static, ()> {
+    BUSY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Step {
+    pub fn track_count(&self) -> usize {
+        self.tracks.len()
+    }
+}
+
+#[derive(Debug)]
+struct Before {
+    track_id: i64,
+    /// Replaced tags, and time and size of the file after that change. The
+    /// file must still have those, or someone else has changed it since.
+    tags: Option<(TagBackup, (i64, i64))>,
+    settings: Settings,
+}
+
+/// App-owned settings of a track and its album.
+#[derive(Debug, Clone, PartialEq)]
+struct Settings {
+    track_gain_db: Option<f64>,
+    album: Option<AlbumSettings>,
+}
+
+impl Settings {
+    fn of(conn: &Connection, track_id: i64) -> anyhow::Result<Option<Self>> {
+        let Some(track) = tracks::find_by_id(conn, track_id)? else {
+            return Ok(None);
+        };
+        let album = match track.album_id {
+            Some(id) => Some(album_settings(conn, id)?),
+            None => None,
+        };
+        Ok(Some(Self {
+            track_gain_db: track.song_gain_db,
+            album,
+        }))
+    }
+}
+
+fn album_settings(conn: &Connection, id: i64) -> anyhow::Result<AlbumSettings> {
+    let gain = albums::by_id(conn, id)?.and_then(|album| album.album_gain_db);
+    Ok((gain, albums::libraries_for(conn, id)?))
+}
+
+/// The albums the tracks are in now.
+fn albums_of(conn: &Connection, ids: impl Iterator<Item = i64>) -> anyhow::Result<Vec<i64>> {
+    let mut found = BTreeSet::new();
+    for id in ids {
+        if let Some(track) = tracks::find_by_id(conn, id)? {
+            found.extend(track.album_id);
         }
-        // Slow, so the database is not locked meanwhile.
-        match metadata::write(&edit.path, &edit.tags).and_then(|()| scan::read_file(&edit.path)) {
-            Ok(file) => written.push((edit.track_id, &edit.path, file)),
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// A file that was written, read back for the library.
+struct Written {
+    track_id: i64,
+    path: PathBuf,
+    file: ScannedFile,
+    backup: TagBackup,
+}
+
+/// Reads the settings of the tracks before anything changes.
+fn settings_of(
+    conn: &Connection,
+    ids: impl Iterator<Item = i64>,
+) -> anyhow::Result<Vec<(i64, Settings)>> {
+    let mut all = Vec::new();
+    for id in ids {
+        if let Some(settings) = Settings::of(conn, id)? {
+            all.push((id, settings));
+        }
+    }
+    Ok(all)
+}
+
+fn write_all(
+    files: Vec<(
+        i64,
+        PathBuf,
+        impl FnOnce(&Path) -> anyhow::Result<TagBackup>,
+    )>,
+    errors: &mut Vec<String>,
+) -> Vec<Written> {
+    let mut written: Vec<Written> = Vec::new();
+    for (track_id, path, write) in files {
+        let result = write(&path).and_then(|backup| Ok((backup, scan::read_file(&path)?)));
+        match result {
+            Ok((mut backup, file)) => {
+                if let Some(last) = written.last() {
+                    backup.share_pictures(&last.backup);
+                }
+                written.push(Written {
+                    track_id,
+                    path,
+                    file,
+                    backup,
+                });
+            }
             Err(err) => errors.push(format!("{err:#}")),
         }
     }
+    written
+}
+
+fn store_all(conn: &Connection, written: &[Written]) -> anyhow::Result<()> {
+    let files: Vec<_> = written
+        .iter()
+        .map(|w| (w.track_id, w.path.as_path(), &w.file))
+        .collect();
+    scan::store_changed(conn, &files, scan::now_ms())
+}
+
+fn step(
+    before: Vec<(i64, Settings)>,
+    albums: Vec<(i64, AlbumSettings)>,
+    written: Vec<Written>,
+) -> Option<Step> {
+    let mut tags: HashMap<i64, _> = written
+        .into_iter()
+        .map(|w| (w.track_id, (w.backup, (w.file.mtime, w.file.size))))
+        .collect();
+    let tracks: Vec<_> = before
+        .into_iter()
+        .map(|(track_id, settings)| Before {
+            track_id,
+            tags: tags.remove(&track_id),
+            settings,
+        })
+        .collect();
+    (!tracks.is_empty()).then_some(Step { tracks, albums })
+}
+
+/// Writes the edits. A file that cannot be written does not stop the others.
+pub fn apply(db: &Db, edits: &[TrackEdit], app: &LibraryEdits) -> anyhow::Result<Outcome> {
+    let _turn = wait_for_turn();
+    let mut errors = Vec::new();
+    let before = settings_of(&db.lock(), edits.iter().map(|edit| edit.track_id))?;
+    // Slow, so the database is not locked meanwhile.
+    let files = edits
+        .iter()
+        .filter(|edit| edit.tags != TagEdits::default())
+        .map(|edit| {
+            let write = |path: &Path| metadata::write_with_backup(path, &edit.tags);
+            (edit.track_id, edit.path.clone(), write)
+        })
+        .collect();
+    let written = write_all(files, &mut errors);
 
     let conn = db.lock();
-    if !written.is_empty() {
-        let files: Vec<_> = written
-            .iter()
-            .map(|(id, path, file)| (*id, *path, file))
-            .collect();
-        let music_id = libraries::find_or_create(&conn, "Music")?;
-        scan::store_changed(&conn, &files, music_id, scan::now_ms())?;
-    }
+    store_all(&conn, &written)?;
 
     // Only now, because the tags decide which albums the tracks are in.
-    let mut album_ids = Vec::new();
-    for edit in edits {
-        if let Some(gain) = app.track_gain_db {
+    if let Some(gain) = app.track_gain_db {
+        for edit in edits {
             tracks::set_gain(&conn, edit.track_id, gain)?;
         }
-        if let Some(track) = tracks::find_by_id(&conn, edit.track_id)? {
-            album_ids.extend(track.album_id);
-        }
     }
-    album_ids.sort_unstable();
-    album_ids.dedup();
-    for album_id in album_ids {
+    let mut albums_before = Vec::new();
+    for album_id in albums_of(&conn, edits.iter().map(|edit| edit.track_id))? {
+        albums_before.push((album_id, album_settings(&conn, album_id)?));
         if let Some(gain) = app.album_gain_db {
             albums::set_gain(&conn, album_id, gain)?;
         }
@@ -79,7 +235,90 @@ pub fn apply(db: &Db, edits: &[TrackEdit], app: &LibraryEdits) -> anyhow::Result
             albums::set_libraries(&conn, album_id, &ids)?;
         }
     }
-    Ok(errors)
+    let changed = !written.is_empty() || *app != LibraryEdits::default();
+    Ok(Outcome {
+        errors,
+        step: if changed {
+            step(before, albums_before, written)
+        } else {
+            None
+        },
+    })
+}
+
+/// Takes a change back. Files that something else changed since are left
+/// alone and reported. The returned step does the change again.
+pub fn undo(db: &Db, step_back: &Step) -> anyhow::Result<Outcome> {
+    let _turn = wait_for_turn();
+    let mut errors = Vec::new();
+    let mut targets = Vec::new();
+    let mut files = Vec::new();
+    {
+        let conn = db.lock();
+        for before in &step_back.tracks {
+            // The file may have been moved since.
+            let Some(track) = tracks::find_by_id(&conn, before.track_id)? else {
+                continue;
+            };
+            let path = PathBuf::from(track.path);
+            if let Some((backup, stamp)) = &before.tags {
+                if scan::file_stamp(&path).ok() != Some(*stamp) {
+                    errors.push(format!("{} was changed by another program", path.display()));
+                    continue;
+                }
+                let restore = |path: &Path| metadata::restore(path, backup);
+                files.push((before.track_id, path, restore));
+            }
+            targets.push(before);
+        }
+    }
+    let mut now = settings_of(&db.lock(), targets.iter().map(|before| before.track_id))?;
+    let mut albums_now = Vec::new();
+    for (id, _) in &step_back.albums {
+        let conn = db.lock();
+        if albums::by_id(&conn, *id)?.is_some() {
+            albums_now.push((*id, album_settings(&conn, *id)?));
+        }
+    }
+    let written = write_all(files, &mut errors);
+    let done: HashSet<i64> = written.iter().map(|w| w.track_id).collect();
+    targets.retain(|before| before.tags.is_none() || done.contains(&before.track_id));
+    let undone: HashSet<i64> = targets.iter().map(|before| before.track_id).collect();
+    now.retain(|(id, _)| undone.contains(id));
+
+    let conn = db.lock();
+    store_all(&conn, &written)?;
+    let known: Vec<i64> = libraries::list(&conn)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let set_album = |id: i64, (gain, members): &AlbumSettings| -> anyhow::Result<()> {
+        albums::set_gain(&conn, id, *gain)?;
+        // Without libraries that were removed since.
+        let members = members.iter().copied().filter(|id| known.contains(id));
+        albums::set_libraries(&conn, id, &members.collect::<Vec<_>>())
+    };
+    if !targets.is_empty() {
+        for (id, settings) in &step_back.albums {
+            if albums::by_id(&conn, *id)?.is_some() {
+                set_album(*id, settings)?;
+            }
+        }
+    }
+    let mut done = HashSet::new();
+    for before in targets {
+        tracks::set_gain(&conn, before.track_id, before.settings.track_gain_db)?;
+        let album = tracks::find_by_id(&conn, before.track_id)?.and_then(|track| track.album_id);
+        if let (Some(album), Some(settings)) = (album, &before.settings.album)
+            && done.insert(album)
+        {
+            set_album(album, settings)?;
+        }
+    }
+    Ok(Outcome {
+        errors,
+        step: step(now, albums_now, written),
+    })
 }
 
 #[cfg(test)]
@@ -143,7 +382,9 @@ mod tests {
             year: Some(None),
             ..Default::default()
         };
-        let errors = apply(db.db(), &edit(&rows[..1], tags), &LibraryEdits::default()).unwrap();
+        let errors = apply(db.db(), &edit(&rows[..1], tags), &LibraryEdits::default())
+            .unwrap()
+            .errors;
         assert!(errors.is_empty(), "{errors:?}");
 
         let file = metadata::read(Path::new(&rows[0].path)).unwrap();
@@ -230,7 +471,9 @@ mod tests {
             track_gain_db: Some(Some(2.5)),
             ..Default::default()
         };
-        let errors = apply(db.db(), &edit(&rows, album("New")), &settings).unwrap();
+        let errors = apply(db.db(), &edit(&rows, album("New")), &settings)
+            .unwrap()
+            .errors;
         assert_eq!(errors.len(), 1);
         let saved = all(&db).iter().filter(|r| r.album_title == "New").count();
         assert_eq!(saved, 2);
@@ -257,5 +500,109 @@ mod tests {
             .map(|r| r.id)
             .collect();
         assert_eq!(order, [ids[2], ids[0], ids[1]]);
+    }
+
+    /// Everything about the library that an undo has to bring back.
+    fn state(db: &TempDb) -> Vec<(String, String, Vec<i64>, Option<f64>, f64, Vec<u8>)> {
+        all(db)
+            .into_iter()
+            .map(|row| {
+                let ids = albums::libraries_for(&db.db().lock(), row.album_id.unwrap()).unwrap();
+                let meta = metadata::read(Path::new(&row.path)).unwrap();
+                let cover = metadata::extract_cover(Path::new(&row.path)).unwrap();
+                (
+                    format!("{} {:?} {:?}", meta.title, meta.raw, meta.year),
+                    format!("{} {:?}", row.album_title, row.track_number),
+                    ids,
+                    row.song_gain_db,
+                    row.gain_db,
+                    cover.unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn undo_and_redo_bring_back_tags_covers_and_settings() {
+        let (db, rows) = library();
+        let asmr = libraries::find_or_create(&db.db().lock(), "ASMR").unwrap();
+        let cover = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.png");
+        let before = state(&db);
+        let album_id = rows[0].album_id;
+        // Splits two tracks off, with everything else changed as well.
+        let tags = TagEdits {
+            title: Some("Same".into()),
+            artists: Some("X;Y".into()),
+            year: Some(Some(1999)),
+            track_number: Some(None),
+            cover: Some(Some(std::fs::read(cover).unwrap())),
+            ..album("Split")
+        };
+        let app = LibraryEdits {
+            track_gain_db: Some(Some(-3.0)),
+            album_gain_db: Some(Some(-6.0)),
+            libraries: vec![(asmr, true)],
+        };
+        let done = apply(db.db(), &edit(&rows[..2], tags), &app).unwrap();
+        assert!(done.errors.is_empty());
+        let after = state(&db);
+        assert_ne!(after, before);
+
+        let undone = undo(db.db(), &done.step.unwrap()).unwrap();
+        assert!(undone.errors.is_empty(), "{:?}", undone.errors);
+        assert_eq!(state(&db), before);
+        assert!(all(&db).iter().all(|row| row.album_id == album_id));
+
+        let redone = undo(db.db(), &undone.step.unwrap()).unwrap();
+        assert_eq!(state(&db), after);
+        undo(db.db(), &redone.step.unwrap()).unwrap();
+        assert_eq!(state(&db), before);
+        // The library agrees with the files.
+        let stats = scan::scan(&[db.dir().join("music")], db.db(), None).unwrap();
+        assert_eq!((stats.unchanged, stats.updated), (3, 0));
+    }
+
+    #[test]
+    fn undo_restores_the_album_that_tracks_were_moved_into() {
+        let (db, rows) = library();
+        apply(
+            db.db(),
+            &edit(&rows[2..], album("Other")),
+            &Default::default(),
+        )
+        .unwrap();
+        let before = state(&db);
+        let app = LibraryEdits {
+            album_gain_db: Some(Some(-6.0)),
+            ..Default::default()
+        };
+        let done = apply(db.db(), &edit(&rows[..1], album("Other")), &app).unwrap();
+        let after = state(&db);
+        let undone = undo(db.db(), &done.step.unwrap()).unwrap();
+        assert_eq!(state(&db), before);
+        undo(db.db(), &undone.step.unwrap()).unwrap();
+        assert_eq!(state(&db), after);
+    }
+
+    #[test]
+    fn undo_leaves_files_alone_that_changed_since() {
+        let (db, rows) = library();
+        let done = apply(db.db(), &edit(&rows, album("New")), &Default::default()).unwrap();
+        let path = PathBuf::from(&rows[0].path);
+        let other = TagEdits {
+            comment: Some("a much longer comment from another program".into()),
+            ..Default::default()
+        };
+        metadata::write(&path, &other).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+
+        let undone = undo(db.db(), &done.step.unwrap()).unwrap();
+        assert_eq!(undone.errors.len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            metadata::read(Path::new(&rows[1].path)).unwrap().album,
+            "Old"
+        );
+        assert_eq!(undone.step.unwrap().track_count(), 2);
     }
 }

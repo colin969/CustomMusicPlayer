@@ -1,6 +1,6 @@
 //! Key bindings.
 
-use gpui::{App, KeyBinding, actions};
+use gpui::{App, KeyBinding, NoAction, actions};
 
 use super::{menu, text_input as input};
 
@@ -16,20 +16,71 @@ actions!(
     ]
 );
 
+actions!(
+    track_list,
+    [
+        Up,
+        Down,
+        PageUp,
+        PageDown,
+        First,
+        Last,
+        ExtendUp,
+        ExtendDown,
+        ExtendPageUp,
+        ExtendPageDown,
+        ExtendFirst,
+        ExtendLast,
+        PlaySelected,
+        RemoveSelected
+    ]
+);
+
 pub fn bind(cx: &mut App) {
+    let player = Some("Player");
     let text = Some("TextInput");
     let dialog = Some("Dialog");
     cx.bind_keys([
         KeyBinding::new("ctrl-q", menu::Quit, None),
         KeyBinding::new("f5", menu::RescanLibrary, None),
         KeyBinding::new("ctrl-,", menu::Preferences, None),
-        KeyBinding::new("space", menu::PlayPause, Some("Player")),
-        KeyBinding::new("ctrl-a", menu::SelectAll, Some("Player")),
-        KeyBinding::new("alt-enter", menu::EditTags, Some("Player")),
+        KeyBinding::new("space", menu::PlayPause, player),
+        KeyBinding::new("ctrl-a", menu::SelectAll, player),
+        KeyBinding::new("alt-enter", menu::EditTags, player),
+        KeyBinding::new("ctrl-z", menu::Undo, player),
+        KeyBinding::new("ctrl-shift-z", menu::Redo, player),
+        KeyBinding::new("ctrl-y", menu::Redo, player),
+        KeyBinding::new("escape", Dismiss, player),
+        KeyBinding::new("up", Up, player),
+        KeyBinding::new("down", Down, player),
+        KeyBinding::new("pageup", PageUp, player),
+        KeyBinding::new("pagedown", PageDown, player),
+        KeyBinding::new("home", First, player),
+        KeyBinding::new("end", Last, player),
+        KeyBinding::new("shift-up", ExtendUp, player),
+        KeyBinding::new("shift-down", ExtendDown, player),
+        KeyBinding::new("shift-pageup", ExtendPageUp, player),
+        KeyBinding::new("shift-pagedown", ExtendPageDown, player),
+        KeyBinding::new("shift-home", ExtendFirst, player),
+        KeyBinding::new("shift-end", ExtendLast, player),
+        KeyBinding::new("enter", PlaySelected, player),
+        KeyBinding::new("delete", RemoveSelected, player),
         KeyBinding::new("enter", Confirm, dialog),
         KeyBinding::new("escape", Dismiss, dialog),
         KeyBinding::new("tab", FocusNext, dialog),
         KeyBinding::new("shift-tab", FocusPrevious, dialog),
+        // Typing a playlist name must not reach the track list behind it.
+        KeyBinding::new("ctrl-z", NoAction, text),
+        KeyBinding::new("ctrl-shift-z", NoAction, text),
+        KeyBinding::new("ctrl-y", NoAction, text),
+        KeyBinding::new("up", NoAction, text),
+        KeyBinding::new("down", NoAction, text),
+        KeyBinding::new("pageup", NoAction, text),
+        KeyBinding::new("pagedown", NoAction, text),
+        KeyBinding::new("shift-up", NoAction, text),
+        KeyBinding::new("shift-down", NoAction, text),
+        KeyBinding::new("shift-pageup", NoAction, text),
+        KeyBinding::new("shift-pagedown", NoAction, text),
         KeyBinding::new("backspace", input::Backspace, text),
         KeyBinding::new("shift-backspace", input::Backspace, text),
         KeyBinding::new("delete", input::Delete, text),

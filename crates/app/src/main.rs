@@ -20,12 +20,6 @@ fn load_bundled_fonts(cx: &App) {
 
 fn register_actions(cx: &mut App) {
     cx.on_action(|_: &menu::Quit, cx| cx.quit());
-    cx.on_action(|_: &menu::Undo, _cx| eprintln!("[menu] Undo (not implemented yet)"));
-    cx.on_action(|_: &menu::Redo, _cx| eprintln!("[menu] Redo (not implemented yet)"));
-    cx.on_action(|_: &menu::About, _cx| {
-        eprintln!("[menu] About Custom Music Player (not implemented yet)")
-    });
-
     keys::bind(cx);
     cx.set_menus(menu::gpui_menus());
 }
@@ -81,6 +75,8 @@ fn main() {
                         ..Default::default()
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(gpui::px(900.0), gpui::px(600.0))),
+                    app_id: Some(ui::APP_ID.into()),
                     ..Default::default()
                 },
                 |window, cx| {

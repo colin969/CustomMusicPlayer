@@ -52,6 +52,8 @@ pub struct ScanStats {
     pub updated: usize,
     pub unchanged: usize,
     pub missing: usize,
+    /// Known files found under another path.
+    pub moved: usize,
     /// Files that could not be read; they are skipped, not fatal.
     pub failed: usize,
 }
@@ -103,13 +105,19 @@ pub fn scan(
     let total = candidates.len();
     emit(progress, ScanEvent::Started { total });
 
-    let (existing, music_id) = {
-        let conn = db.lock();
-        (
-            load_existing(&conn)?,
-            libraries::find_or_create(&conn, "Music")?,
-        )
-    };
+    let existing = load_existing(&db.lock())?;
+    let found: HashSet<_> = candidates
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .collect();
+    // Tracks whose file is gone, by size: a new file may be one of them.
+    let mut gone: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (path, row) in &existing {
+        if !found.contains(path.as_str()) && !Path::new(path).exists() {
+            gone.entry(row.size_bytes).or_default().push(row.id);
+        }
+    }
+    let mut maybe_moved = Vec::new();
 
     let mut stats = ScanStats::default();
     let now = now_ms();
@@ -119,8 +127,11 @@ pub fn scan(
         // File IO happens without the database lock.
         match read_if_changed(path, existing_row) {
             Ok(None) => stats.unchanged += 1,
+            Ok(Some(file)) if existing_row.is_none() && gone.contains_key(&file.size) => {
+                maybe_moved.push((path, file));
+            }
             Ok(Some(file)) => {
-                store_file(db, path, &file, existing_row, music_id, now)?;
+                store_file(db, path, &file, existing_row, now)?;
                 if existing_row.is_some() {
                     stats.updated += 1;
                     emit(progress, ScanEvent::Updated { path: path.clone() });
@@ -151,15 +162,15 @@ pub fn scan(
         );
     }
 
+    let moved = store_moved(db, maybe_moved, &gone, now, &mut stats, progress)?;
+
     // Deleted, or in a folder that is no longer part of the library. Hidden
     // rather than removed, so offsets and playlists survive its return.
-    let found: HashSet<_> = candidates
-        .iter()
-        .map(|path| path.to_string_lossy())
-        .collect();
     let mut missing_paths: Vec<&String> = existing
         .iter()
-        .filter(|(path_str, row)| !row.missing && !found.contains(path_str.as_str()))
+        .filter(|(path_str, row)| {
+            !row.missing && !found.contains(path_str.as_str()) && !moved.contains(&row.id)
+        })
         .map(|(path_str, _)| path_str)
         .collect();
     missing_paths.sort();
@@ -184,10 +195,93 @@ pub fn scan(
     Ok(stats)
 }
 
+/// Gives moved or renamed files back their track, and with it playlists and
+/// offsets. Files that are not certainly one of the `gone` tracks are added as
+/// new ones. Returns the ids of the tracks that were found again.
+fn store_moved(
+    db: &Db,
+    files: Vec<(&PathBuf, ScannedFile)>,
+    gone: &HashMap<i64, Vec<i64>>,
+    now: i64,
+    stats: &mut ScanStats,
+    progress: Option<&Sender<ScanEvent>>,
+) -> anyhow::Result<HashSet<i64>> {
+    let mut moved: Vec<(i64, &Path, &ScannedFile)> = Vec::new();
+    let mut new = Vec::new();
+    {
+        let mut matches = Vec::new();
+        let mut claims: HashMap<i64, usize> = HashMap::new();
+        for (_, file) in &files {
+            let conn = db.lock();
+            let mut same = Vec::new();
+            for &id in gone.get(&file.size).into_iter().flatten() {
+                if is_same_track(&conn, id, file)? {
+                    *claims.entry(id).or_default() += 1;
+                    same.push(id);
+                }
+            }
+            matches.push(same);
+        }
+        for ((path, file), same) in files.iter().zip(matches) {
+            match same.as_slice() {
+                [id] if claims[id] == 1 => moved.push((*id, path.as_path(), file)),
+                _ => new.push((*path, file)),
+            }
+        }
+    }
+    // The tags are the same, so the album is too, and the files can go one by
+    // one. The window may use the database in between.
+    for file in &moved {
+        store_changed(&db.lock(), &[*file], now)?;
+    }
+    for (path, file) in new {
+        store_file(db, path, file, None, now)?;
+        stats.added += 1;
+        emit(progress, ScanEvent::Added { path: path.clone() });
+    }
+    stats.moved = moved.len();
+    for (_, path, _) in &moved {
+        emit(
+            progress,
+            ScanEvent::Updated {
+                path: path.to_path_buf(),
+            },
+        );
+    }
+    Ok(moved.iter().map(|(id, ..)| *id).collect())
+}
+
+fn is_same_track(conn: &Connection, id: i64, file: &ScannedFile) -> anyhow::Result<bool> {
+    let Some(track) = tracks::find_by_id(conn, id)? else {
+        return Ok(false);
+    };
+    let Some(album_id) = track.album_id else {
+        return Ok(false);
+    };
+    let (title, album_artists) = album_identity(&file.meta);
+    let new = build_track_upsert(Path::new(""), &file.meta, album_id, 0, file.size, 0, 0);
+    Ok(track.size_bytes == new.size_bytes
+        && track.duration_ms == new.duration_ms
+        && track.title == new.title
+        && track.track_number == new.track_number
+        && track.disc_number == new.disc_number
+        && track.year == new.year
+        && track.composer == new.composer
+        && track.codec == new.codec
+        && tracks::artists_for(conn, id, "artist")? == file.meta.artists
+        && albums::by_key(conn, &album_key(&title, &album_artists))? == Some(album_id))
+}
+
 pub(crate) struct ScannedFile {
     pub meta: metadata::TrackMetadata,
-    mtime: i64,
-    size: i64,
+    pub mtime: i64,
+    pub size: i64,
+}
+
+/// Modification time and size, as stored for change detection.
+pub(crate) fn file_stamp(path: &Path) -> anyhow::Result<(i64, i64)> {
+    let info = fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
+    Ok((mtime_ms(&info), info.len() as i64))
 }
 
 /// Reads the file's tags, or returns `None` when its mtime and size still
@@ -219,15 +313,14 @@ fn store_file(
     path: &Path,
     file: &ScannedFile,
     existing: Option<&ExistingTrack>,
-    music_id: i64,
     now: i64,
 ) -> anyhow::Result<()> {
     let conn = db.lock();
     match existing {
-        Some(row) => store_changed(&conn, &[(row.id, path, file)], music_id, now),
+        Some(row) => store_changed(&conn, &[(row.id, path, file)], now),
         None => {
             let (title, album_artists) = album_identity(&file.meta);
-            let album_id = create_album(&conn, &file.meta, title, album_artists, None, music_id)?;
+            let album_id = create_album(&conn, &file.meta, title, album_artists, None)?;
             let upsert =
                 build_track_upsert(path, &file.meta, album_id, file.mtime, file.size, now, now);
             tracks::insert(&conn, &upsert).map(|_| ())
@@ -241,7 +334,6 @@ fn store_file(
 pub(crate) fn store_changed(
     conn: &Connection,
     files: &[(i64, &Path, &ScannedFile)],
-    music_id: i64,
     now: i64,
 ) -> anyhow::Result<()> {
     // (old album, new key) -> tracks
@@ -278,7 +370,7 @@ pub(crate) fn store_changed(
                 albums::rename(conn, old, key, &title, &album_artists)?;
                 old
             }
-            (old, None) => create_album(conn, meta, title, album_artists, old, music_id)?,
+            (old, None) => create_album(conn, meta, title, album_artists, old)?,
         };
         for &ix in members {
             let (id, path, file) = files[ix];
@@ -320,14 +412,13 @@ fn create_album(
     title: String,
     album_artists: Vec<String>,
     parent: Option<i64>,
-    music_id: i64,
 ) -> anyhow::Result<i64> {
     let (album_gain_db, libraries) = match parent {
         Some(parent) => (
             albums::by_id(conn, parent)?.and_then(|album| album.album_gain_db),
             albums::libraries_for(conn, parent)?,
         ),
-        None => (None, vec![music_id]),
+        None => (None, libraries::default_id(conn)?.into_iter().collect()),
     };
     let upsert = AlbumUpsert {
         key: album_key(&title, &album_artists),
@@ -738,6 +829,7 @@ mod tests {
                 unchanged: 2,
                 missing: 0,
                 failed: 0,
+                moved: 0,
             }
         );
 
@@ -838,6 +930,79 @@ mod tests {
         let third = scan(&[root.clone()], tmp.db(), None)?;
         assert_eq!(third.missing, 0);
         assert_eq!(third.unchanged, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn moved_files_keep_their_track_but_copies_and_twins_do_not() -> anyhow::Result<()> {
+        let tmp = TempDb::new()?;
+        let db = tmp.db();
+        let root = fs::canonicalize(tmp.dir())?.join("music");
+        copy_fixture(TONE, &root.join("old/a.flac"));
+        copy_fixture(SECOND, &root.join("old/b.mp3"));
+        let roots = [root.clone()];
+        scan(&roots, db, None)?;
+        let id = |name: &str| -> anyhow::Result<Option<i64>> {
+            let path = root.join(name);
+            let track = tracks::find_by_path(&db.lock(), &path.to_string_lossy())?;
+            Ok(track.filter(|track| !track.missing).map(|track| track.id))
+        };
+        let (a, b) = (id("old/a.flac")?.unwrap(), id("old/b.mp3")?.unwrap());
+        tracks::set_gain(&db.lock(), a, Some(-4.0))?;
+        let album = tracks::find_by_id(&db.lock(), a)?.unwrap().album_id;
+
+        // A renamed folder and a renamed file.
+        fs::rename(root.join("old"), root.join("new"))?;
+        fs::rename(root.join("new/a.flac"), root.join("new/first.flac"))?;
+        let stats = scan(&roots, db, None)?;
+        assert_eq!((stats.moved, stats.added, stats.missing), (2, 0, 0));
+        assert_eq!(id("new/first.flac")?, Some(a));
+        assert_eq!(id("new/b.mp3")?, Some(b));
+        let track = tracks::find_by_id(&db.lock(), a)?.unwrap();
+        assert_eq!((track.song_gain_db, track.album_id), (Some(-4.0), album));
+
+        // A copy is a second track.
+        copy_fixture(TONE, &root.join("copy.flac"));
+        let stats = scan(&roots, db, None)?;
+        assert_eq!((stats.moved, stats.added), (0, 1));
+        let copy = id("copy.flac")?.unwrap();
+        assert_ne!(copy, a);
+
+        // Two identical files that both moved cannot be told apart.
+        fs::rename(root.join("copy.flac"), root.join("x.flac"))?;
+        fs::rename(root.join("new/first.flac"), root.join("y.flac"))?;
+        let stats = scan(&roots, db, None)?;
+        assert_eq!((stats.moved, stats.added, stats.missing), (0, 2, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn renamed_and_removed_default_libraries_do_not_come_back() -> anyhow::Result<()> {
+        let tmp = TempDb::new()?;
+        let root = tmp.dir().join("music");
+        fs::create_dir(&root)?;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone.flac");
+        let default = libraries::default_id(&tmp.db().lock())?.unwrap();
+        libraries::rename(&tmp.db().lock(), default, "Songs")?;
+        fs::copy(&fixture, root.join("1.flac"))?;
+        scan(&[root.clone()], tmp.db(), None)?;
+
+        let names = || -> anyhow::Result<Vec<String>> {
+            let list = libraries::list(&tmp.db().lock())?;
+            Ok(list.into_iter().map(|(_, name)| name).collect())
+        };
+        assert_eq!(names()?, ["ASMR", "Audiobook", "Songs", "Soundtrack"]);
+        let tagged: i64 = tmp.db().lock().query_row(
+            "SELECT count(*) FROM album_libraries WHERE library_id = ?1",
+            [default],
+            |row| row.get(0),
+        )?;
+        assert_eq!(tagged, 1);
+
+        libraries::delete(&tmp.db().lock(), default)?;
+        fs::copy(fixture.with_file_name("second.mp3"), root.join("2.mp3"))?;
+        assert_eq!(scan(&[root], tmp.db(), None)?.added, 1);
+        assert_eq!(names()?, ["ASMR", "Audiobook", "Soundtrack"]);
         Ok(())
     }
 

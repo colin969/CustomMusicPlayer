@@ -148,6 +148,20 @@ pub fn tracks(db: &Db, filter: &FilterState) -> Result<Vec<TrackRow>> {
     select_tracks(db, &clauses, params)
 }
 
+/// How many tracks match, without loading them.
+pub fn count(db: &Db, filter: &FilterState) -> Result<usize> {
+    let mut params: Vec<Value> = Vec::new();
+    let clauses = filter_clauses(filter, true, true, true, true, &mut params);
+    let sql = format!(
+        "SELECT COUNT(*) FROM tracks t JOIN albums a ON a.id = t.album_id \
+         WHERE t.missing = 0{clauses}"
+    );
+    let count: i64 = db
+        .lock()
+        .query_row(&sql, rusqlite::params_from_iter(params), |row| row.get(0))?;
+    Ok(count as usize)
+}
+
 /// The members of a manual playlist, in playlist order.
 pub(crate) fn playlist_tracks(db: &Db, playlist_id: i64, order: &[i64]) -> Result<Vec<TrackRow>> {
     let clause = " AND t.id IN (SELECT track_id FROM playlist_tracks WHERE playlist_id = ?)";
@@ -160,18 +174,18 @@ pub(crate) fn playlist_tracks(db: &Db, playlist_id: i64, order: &[i64]) -> Resul
 /// `clauses` are ANDed to the query; see `filter_clauses` for the aliases.
 fn select_tracks(db: &Db, clauses: &str, params: Vec<Value>) -> Result<Vec<TrackRow>> {
     let sql = format!(
-        "SELECT t.id, t.path, t.dir, t.filename, t.album_id, t.title, t.track_number, \
+        "WITH names AS MATERIALIZED ( \
+             SELECT aa.album_id, group_concat(ar.name, '; ' ORDER BY aa.position) AS names \
+             FROM album_artists aa JOIN artists ar ON ar.id = aa.artist_id \
+             GROUP BY aa.album_id) \
+         SELECT t.id, t.path, t.dir, t.filename, t.album_id, t.title, t.track_number, \
          t.total_tracks, t.disc_number, t.total_discs, t.year, t.genre, t.composer, \
          t.performer, t.comment, t.bitrate, t.sample_rate, t.channels, t.duration_ms, \
          t.codec, t.song_gain_db, t.mtime_ms, t.size_bytes, t.missing, t.added_at, \
          t.updated_at, \
          a.title AS album_title, \
          CAST(COALESCE(t.song_gain_db, a.album_gain_db, 0.0) AS REAL) AS gain_db, \
-         COALESCE((SELECT group_concat(ar.name, '; ') FROM ( \
-             SELECT ar.name FROM album_artists aa \
-             JOIN artists ar ON ar.id = aa.artist_id \
-             WHERE aa.album_id = a.id ORDER BY aa.position \
-         ) ar), '') AS album_artists, \
+         COALESCE(names.names, '') AS album_artists, \
          COALESCE((SELECT group_concat(ar.name, '; ') FROM ( \
              SELECT ar.name FROM track_artists ta \
              JOIN artists ar ON ar.id = ta.artist_id \
@@ -179,8 +193,8 @@ fn select_tracks(db: &Db, clauses: &str, params: Vec<Value>) -> Result<Vec<Track
          ) ar), '') AS artists \
          FROM tracks t \
          JOIN albums a ON a.id = t.album_id \
+         LEFT JOIN names ON names.album_id = a.id \
          WHERE t.missing = 0{clauses} \
-         GROUP BY t.id \
          ORDER BY a.title COLLATE NOCASE, a.id, t.disc_number, t.track_number, \
                   t.title COLLATE NOCASE"
     );

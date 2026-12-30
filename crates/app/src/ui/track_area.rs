@@ -10,13 +10,15 @@ use std::sync::Arc;
 
 use core::query::TrackRow;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, Entity, InteractiveElement, IntoElement, ListAlignment,
-    ListState, MouseButton, ObjectFit, ParentElement, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window, div, img, list, px, rgb,
+    AnyElement, App, AppContext, ClickEvent, Div, Entity, InteractiveElement, IntoElement,
+    ListAlignment, ListOffset, ListState, MouseButton, ObjectFit, ParentElement, Pixels, Point,
+    RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window,
+    div, img, list, px, rgb,
 };
 
 use super::RootView;
 use super::art::ArtCache;
+use super::drag::{DraggedTracks, DropLine, Ghost};
 
 use crate::theme::Theme;
 
@@ -83,6 +85,8 @@ enum TableRow {
     },
     Track {
         id: i64,
+        /// Position in the query result.
+        index: usize,
         art: ArtSource,
         /// Position within the album group; selects the art slice to draw.
         group_ix: usize,
@@ -161,6 +165,7 @@ fn build_rows(tracks: &[TrackRow]) -> Vec<TableRow> {
 
         rows.push(TableRow::Track {
             id: track.id,
+            index: ix,
             art: art.get_or_insert_with(|| ArtSource::of(track)).clone(),
             group_ix,
             artist,
@@ -240,6 +245,9 @@ pub(super) struct RowContext {
     pub art: Entity<ArtCache>,
     pub selected: Rc<HashSet<i64>>,
     pub playing: Option<i64>,
+    /// Dragged tracks can be dropped between the rows.
+    pub reorder: bool,
+    pub drop_line: Option<DropLine>,
 }
 
 fn render_row(
@@ -264,6 +272,7 @@ fn render_row(
         TableRow::Group { heading, first } => {
             let first = *first;
             let root = ctx.root.clone();
+            let drag_root = ctx.root.clone();
             line.h(px(theme.row_height))
                 .pl(px(4.0))
                 .pr(px(SCROLLBAR_GUTTER))
@@ -271,6 +280,10 @@ fn render_row(
                 .id(("album-heading", ix))
                 .on_click(move |_: &ClickEvent, _, cx: &mut App| {
                     root.update(cx, |root, cx| root.click_group(first, cx)).ok();
+                })
+                .on_drag(DraggedTracks, move |_, offset, _, cx| {
+                    let label = drag_root.update(cx, |root, cx| root.drag_group(first, cx));
+                    cx.new(|_| Ghost::new(label.unwrap_or_default(), offset))
                 })
                 .child(div().min_w(px(0.0)).truncate().child(heading.clone()))
                 .child(
@@ -294,10 +307,12 @@ fn render_row(
             year,
             bitrate,
             length,
+            ..
         } => {
             let id = *id;
             let root = ctx.root.clone();
             let menu_root = ctx.root.clone();
+            let drag_root = ctx.root.clone();
             let mut cells = div()
                 .id(("track-row", ix))
                 .flex()
@@ -316,6 +331,10 @@ fn render_row(
                         root.click_track(id, event.modifiers(), play, cx)
                     })
                     .ok();
+                })
+                .on_drag(DraggedTracks, move |_, offset, _, cx| {
+                    let label = drag_root.update(cx, |root, cx| root.drag_track(id, cx));
+                    cx.new(|_| Ghost::new(label.unwrap_or_default(), offset))
                 })
                 .on_mouse_down(MouseButton::Right, move |event, _, cx: &mut App| {
                     menu_root
@@ -336,11 +355,26 @@ fn render_row(
                 .child(cell(theme, year.clone(), COL_YEAR))
                 .child(cell(theme, bitrate.clone(), COL_BITRATE))
                 .child(cell(theme, length.clone(), COL_LENGTH));
-            line.h(px(theme.row_height))
+            let mut line = line
+                .relative()
+                .h(px(theme.row_height))
                 .pr(px(SCROLLBAR_GUTTER))
                 .child(slice(art, *group_ix as f32 * theme.row_height))
-                .child(cells)
-                .into_any_element()
+                .child(cells);
+            if let Some(drop) = ctx.drop_line.filter(|drop| drop.row == ix) {
+                let mark = div()
+                    .absolute()
+                    .left(px(ART_COLUMN))
+                    .right(px(SCROLLBAR_GUTTER))
+                    .h(px(2.0))
+                    .bg(rgb(theme.accent.value()));
+                line = line.child(if drop.below {
+                    mark.bottom_0()
+                } else {
+                    mark.top_0()
+                });
+            }
+            line.into_any_element()
         }
         TableRow::Filler { art, track_count } => line
             .h(px(filler_height(*track_count, theme.row_height)))
@@ -364,10 +398,104 @@ impl TrackTable {
         }
     }
 
-    /// Rebuilds the grouped row model and resets the virtualized list.
-    pub fn set_tracks(&mut self, tracks: &[TrackRow]) {
+    /// Rebuilds the grouped row model. `keep_scroll` if the same list is shown
+    /// again after a change.
+    pub fn set_tracks(&mut self, tracks: &[TrackRow], keep_scroll: bool) {
+        let top = self.list_state.logical_scroll_top();
         self.rows = Rc::new(build_rows(tracks));
         self.list_state.reset(self.rows.len());
+        if keep_scroll && top.item_ix < self.rows.len() {
+            self.list_state.scroll_to(top);
+        }
+    }
+
+    /// Where tracks dropped at `pointer` would go, if it is over the table.
+    pub fn drop_line(&self, pointer: Point<Pixels>) -> Option<DropLine> {
+        if !self.list_state.viewport_bounds().contains(&pointer) {
+            return None;
+        }
+        let after = |row: usize| match self.rows.get(row) {
+            Some(TableRow::Track { index, .. }) => Some(DropLine {
+                row,
+                below: true,
+                to: index + 1,
+            }),
+            _ => None,
+        };
+        for row in self.list_state.logical_scroll_top().item_ix..self.rows.len() {
+            let bounds = self.list_state.bounds_for_item(row)?;
+            if pointer.y >= bounds.bottom() {
+                continue;
+            }
+            return match &self.rows[row] {
+                TableRow::Group { first, .. } => Some(DropLine {
+                    row: row + 1,
+                    below: false,
+                    to: *first,
+                }),
+                TableRow::Track { index, .. } if pointer.y < bounds.center().y => Some(DropLine {
+                    row,
+                    below: false,
+                    to: *index,
+                }),
+                TableRow::Track { .. } => after(row),
+                TableRow::Filler { .. } => after(row.checked_sub(1)?),
+            };
+        }
+        // Below everything. The last row is always filler.
+        after(self.rows.len().checked_sub(2)?)
+    }
+
+    /// Scrolls a little if `pointer` is near the upper or lower edge.
+    pub fn scroll_near_edge(&self, pointer: Point<Pixels>, edge: Pixels) -> bool {
+        let bounds = self.list_state.viewport_bounds();
+        let distance = if pointer.y < bounds.top() + edge {
+            pointer.y - bounds.top() - edge
+        } else if pointer.y > bounds.bottom() - edge {
+            pointer.y - bounds.bottom() + edge
+        } else {
+            return false;
+        };
+        // Faster towards the edge.
+        self.list_state.scroll_by(distance * 0.4);
+        true
+    }
+
+    /// Scrolls as little as needed to show a track.
+    pub fn reveal(&self, track: usize) {
+        let row = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, TableRow::Track { index, .. } if *index == track));
+        let Some(row) = row else {
+            return;
+        };
+        let above = row <= self.list_state.logical_scroll_top().item_ix;
+        if !above && self.list_state.bounds_for_item(row).is_none() {
+            // Far away, where row heights are not known yet.
+            self.list_state.scroll_to(ListOffset {
+                item_ix: row.saturating_sub(5),
+                offset_in_item: px(0.0),
+            });
+            return;
+        }
+        self.list_state.scroll_to_reveal_item(row);
+        // With its album heading.
+        if matches!(self.rows[row], TableRow::Track { group_ix: 0, .. }) {
+            self.list_state.scroll_to_reveal_item(row - 1);
+        }
+    }
+
+    /// How many tracks are on screen, less one so that pages overlap.
+    pub fn page(&self) -> usize {
+        let view = self.list_state.viewport_bounds();
+        let first = self.list_state.logical_scroll_top().item_ix;
+        let tracks = (first..self.rows.len())
+            .map_while(|row| Some((row, self.list_state.bounds_for_item(row)?)))
+            .take_while(|(_, bounds)| bounds.bottom() <= view.bottom())
+            .filter(|(row, _)| matches!(self.rows[*row], TableRow::Track { .. }))
+            .count();
+        tracks.saturating_sub(1).max(1)
     }
 
     fn scrollbar(&self, theme: &Theme) -> Option<Div> {
@@ -399,6 +527,8 @@ impl TrackTable {
 
     pub fn render(&self, ctx: RowContext, empty: &'static str) -> impl IntoElement {
         let theme = &ctx.theme.clone();
+        let root = ctx.root.clone();
+        let reorder = ctx.reorder;
         let header = div()
             .flex()
             .flex_row()
@@ -451,6 +581,18 @@ impl TrackTable {
                 );
             if let Some(bar) = self.scrollbar(theme) {
                 body = body.child(bar);
+            }
+            if reorder {
+                let drop_root = root.clone();
+                body = body
+                    .on_drag_move::<DraggedTracks>(move |event, _, cx| {
+                        let pointer = event.event.position;
+                        root.update(cx, |root, cx| root.drag_over_table(pointer, cx))
+                            .ok();
+                    })
+                    .on_drop::<DraggedTracks>(move |_, _, cx| {
+                        drop_root.update(cx, |root, cx| root.drop_in_table(cx)).ok();
+                    });
             }
             body
         };

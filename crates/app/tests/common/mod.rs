@@ -116,6 +116,17 @@ impl Harness {
         state: SavedState,
         files: Option<Files>,
     ) -> Self {
+        Self::sized(db, theme, config, state, files, (WIDTH, HEIGHT))
+    }
+
+    pub fn sized(
+        db: TempDb,
+        theme: Theme,
+        config: Config,
+        state: SavedState,
+        files: Option<Files>,
+        (width, height): (f32, f32),
+    ) -> Self {
         let text = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new(
             app::ui::FONT_FAMILY,
         ));
@@ -146,7 +157,7 @@ impl Harness {
             open_output: Box::new(move || Ok(Box::new(device.clone()))),
         };
         let window = cx
-            .open_window(size(px(WIDTH), px(HEIGHT)), |window, cx| {
+            .open_window(size(px(width), px(height)), |window, cx| {
                 cx.new(|cx| RootView::new(handle, theme, services, window, cx))
             })
             .expect("window opens");
@@ -161,7 +172,7 @@ impl Harness {
             db,
         };
         // The pointer starts at (0, 0), which would hover the File menu.
-        harness.move_mouse(WIDTH / 2.0, HEIGHT - 60.0);
+        harness.move_mouse(width / 2.0, height - 100.0);
         harness
             .cx
             .update_window(harness.window, |_, window, _| window.refresh())
@@ -207,6 +218,18 @@ impl Harness {
     /// Presses a key, written like `ctrl-a`.
     pub fn key(&mut self, key: &'static str) {
         self.keystroke(Keystroke::parse(key).unwrap());
+    }
+
+    /// Presses keys so fast that nothing happens in between.
+    pub fn keys_at_once(&mut self, keys: &[&'static str]) {
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                for key in keys {
+                    window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+                }
+            })
+            .unwrap();
+        self.cx.run_until_parked();
     }
 
     /// Types text, one key per character.
@@ -275,6 +298,27 @@ impl Harness {
             modifiers: Modifiers::none(),
         }));
         self.release(to.0, to.1, 1);
+    }
+
+    /// Drags without letting go, so that the feedback can be seen.
+    pub fn drag_hold(&mut self, from: (f32, f32), to: (f32, f32)) {
+        self.press(from.0, from.1, 1);
+        for step in 1..=4 {
+            let part = step as f32 / 4.0;
+            let x = from.0 + (to.0 - from.0) * part;
+            let y = from.1 + (to.1 - from.1) * part;
+            self.event(PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(x), px(y)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::none(),
+            }));
+        }
+    }
+
+    pub fn drop_at(&mut self, at: (f32, f32)) {
+        self.release(at.0, at.1, 1);
+        // Lets the view notice that the drag is over.
+        self.advance(Duration::from_millis(50));
     }
 
     fn press(&mut self, x: f32, y: f32, click_count: usize) {

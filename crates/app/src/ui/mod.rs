@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use core::config::{Config, SavedState};
 use core::db::Db;
 use core::db::dao::libraries;
+use core::edit::Step;
 use core::engine::PlaybackState;
 use core::player::{OpenOutput, Player};
 use core::playlists::{self, Playlist, PlaylistKind};
@@ -28,6 +29,7 @@ use gpui::{
 };
 
 use art::ArtCache;
+use drag::Drag;
 use popup::{Choice, Entry, Popup};
 use slider::{SliderBounds, SliderKind};
 use text_input::TextInput;
@@ -36,7 +38,9 @@ use transport::Transport;
 
 use crate::theme::Theme;
 
+mod about;
 mod art;
+mod drag;
 pub mod keys;
 pub mod menu;
 mod menubar;
@@ -58,6 +62,9 @@ pub use transport::TRANSPORT_HEIGHT;
 
 /// Default UI font family (bundled Noto Sans CJK JP OTFs).
 pub const FONT_FAMILY: &str = "Noto Sans CJK JP";
+
+/// Matches the desktop launcher, so that windows get its icon.
+pub const APP_ID: &str = "custom-music-player";
 
 const APP_DIR_NAME: &str = "custom-music-player";
 
@@ -124,6 +131,9 @@ impl Files {
     }
 }
 
+/// Tag edits that can be undone.
+const MAX_UNDO: usize = 50;
+
 /// How often the player is polled and changed state is saved.
 const TICK: Duration = Duration::from_millis(250);
 
@@ -150,6 +160,14 @@ pub struct RootView {
     selected: Rc<HashSet<i64>>,
     /// The track clicked last: Shift extends the selection from here.
     anchor: Option<i64>,
+    /// The other end of a Shift selection, which the keyboard moves.
+    lead: Option<i64>,
+    /// Playlist and filter the table shows, to notice when they change.
+    shown: Option<(Option<i64>, FilterState)>,
+    dragging: Drag,
+    undo_steps: Vec<Step>,
+    redo_steps: Vec<Step>,
+    undoing: bool,
     playlists: Vec<Playlist>,
     /// Playlist shown in the table instead of the filtered library.
     open_playlist: Option<i64>,
@@ -226,6 +244,12 @@ impl RootView {
             total: Duration::ZERO,
             selected: Rc::default(),
             anchor: None,
+            lead: None,
+            shown: None,
+            dragging: Drag::default(),
+            undo_steps: Vec::new(),
+            redo_steps: Vec::new(),
+            undoing: false,
             playlists: Vec::new(),
             open_playlist: None,
             renaming: None,
@@ -279,13 +303,16 @@ impl RootView {
                 view.scanning = None;
                 match result {
                     Ok(stats) => {
-                        if stats.added + stats.updated + stats.missing > 0 {
+                        if stats.added + stats.updated + stats.missing + stats.moved > 0 {
                             view.library_changed(cx);
                         }
                         let mut status = format!(
                             "Scan complete: {} added, {} updated, {} unchanged, {} missing",
                             stats.added, stats.updated, stats.unchanged, stats.missing
                         );
+                        if stats.moved > 0 {
+                            status.push_str(&format!(", {} moved", stats.moved));
+                        }
                         if stats.failed > 0 {
                             status.push_str(&format!(", {} unreadable", stats.failed));
                         }
@@ -506,6 +533,7 @@ impl RootView {
         };
         if let Some(range) = range {
             self.selected = Rc::new(self.tracks[range].iter().map(|track| track.id).collect());
+            self.lead = Some(id);
         } else {
             if modifiers.control {
                 let selected = Rc::make_mut(&mut self.selected);
@@ -516,6 +544,7 @@ impl RootView {
                 self.selected = Rc::new(HashSet::from([id]));
             }
             self.anchor = Some(id);
+            self.lead = Some(id);
         }
         self.control(
             |player| {
@@ -537,7 +566,151 @@ impl RootView {
             .take_while(|track| track.album_id == album);
         self.selected = Rc::new(group.map(|track| track.id).collect());
         self.anchor = Some(self.tracks[first].id);
+        self.lead = self.anchor;
         cx.notify();
+    }
+
+    fn select_only(&mut self, id: i64) {
+        self.selected = Rc::new(HashSet::from([id]));
+        self.anchor = Some(id);
+        self.lead = Some(id);
+    }
+
+    /// Moves the selection with the keyboard. `to` gets the current position
+    /// and the last one; `extend` keeps the other end of the selection.
+    fn move_selection(
+        &mut self,
+        to: impl Fn(usize, usize) -> usize,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(last) = self.tracks.len().checked_sub(1) else {
+            return;
+        };
+        let position = |id| self.tracks.iter().position(|track| track.id == id);
+        let ix = match self.lead.and_then(position) {
+            Some(lead) => to(lead, last).min(last),
+            // Nothing selected yet: start at the top, or at the end for End.
+            None if to(0, usize::MAX) == usize::MAX => last,
+            None => 0,
+        };
+        let id = self.tracks[ix].id;
+        match self.anchor.and_then(position).filter(|_| extend) {
+            Some(from) => {
+                let range = from.min(ix)..=from.max(ix);
+                self.selected = Rc::new(self.tracks[range].iter().map(|t| t.id).collect());
+                self.lead = Some(id);
+            }
+            None => self.select_only(id),
+        }
+        self.track_table.reveal(ix);
+        cx.notify();
+    }
+
+    /// Removes the selected tracks from the open playlist and selects the one
+    /// that takes their place.
+    fn remove_selected(&mut self) -> anyhow::Result<()> {
+        let Some(playlist) = self.manual_playlist() else {
+            return Ok(());
+        };
+        if self.selected.is_empty() {
+            return Ok(());
+        }
+        for id in self.selected_ids() {
+            playlists::remove_track(&self.db, playlist.id, id)?;
+        }
+        let selected = |track: &&TrackRow| self.selected.contains(&track.id);
+        let first = self.tracks.iter().position(|track| selected(&track));
+        let (before, after) = self.tracks.split_at(first.unwrap_or(0));
+        let next = after.iter().find(|track| !selected(track));
+        if let Some(id) = next.or(before.last()).map(|track| track.id) {
+            self.select_only(id);
+        }
+        Ok(())
+    }
+
+    fn add_to_playlist(&mut self, id: i64, tracks: &[i64]) {
+        self.status = match playlists::add_tracks(&self.db, id, tracks) {
+            Ok(()) => {
+                let name = self.playlists.iter().find(|playlist| playlist.id == id);
+                let name = name.map_or("", |playlist| &playlist.name);
+                format!("Added to “{name}”").into()
+            }
+            Err(err) => format!("{err:#}").into(),
+        };
+    }
+
+    /// Remembers a tag edit for undoing it.
+    fn can_undo(&mut self, step: Step) {
+        self.undo_steps.push(step);
+        if self.undo_steps.len() > MAX_UNDO {
+            self.undo_steps.remove(0);
+        }
+        self.redo_steps.clear();
+    }
+
+    /// Takes the last tag edit back, or with `redo` does it again.
+    fn undo(&mut self, redo: bool, cx: &mut Context<Self>) {
+        if self.undoing {
+            return;
+        }
+        let steps = if redo {
+            &mut self.redo_steps
+        } else {
+            &mut self.undo_steps
+        };
+        let Some(step) = steps.pop() else {
+            return;
+        };
+        self.undoing = true;
+        self.status = if redo { "Redoing…" } else { "Undoing…" }.into();
+        cx.notify();
+        let db = self.db.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { core::edit::undo(&db, &step) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |view, cx| {
+                view.undoing = false;
+                view.status = match result {
+                    Ok(outcome) => {
+                        let count = outcome.step.as_ref().map_or(0, Step::track_count);
+                        if let Some(step) = outcome.step {
+                            if redo {
+                                view.undo_steps.push(step);
+                            } else {
+                                view.redo_steps.push(step);
+                            }
+                        }
+                        let done = if redo { "Redone" } else { "Undone" };
+                        let tracks = if count == 1 { "track" } else { "tracks" };
+                        match outcome.errors.as_slice() {
+                            [] => format!("{done}: tag edit of {count} {tracks}"),
+                            [error, ..] => format!(
+                                "{done} for {count} {tracks}, {} skipped: {error}",
+                                outcome.errors.len()
+                            ),
+                        }
+                    }
+                    Err(err) => format!("{err:#}"),
+                }
+                .into();
+                view.library_changed(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn enabled(&self, command: menu::Command) -> bool {
+        match command {
+            menu::Command::Undo => !self.undo_steps.is_empty() && !self.undoing,
+            menu::Command::Redo => !self.redo_steps.is_empty() && !self.undoing,
+            menu::Command::EditTags => !self.selected.is_empty(),
+            menu::Command::RescanLibrary => !self.config.library_roots.is_empty(),
+            _ => true,
+        }
     }
 
     fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -567,8 +740,7 @@ impl RootView {
     /// selects that track first.
     fn track_menu(&mut self, id: i64, at: Point<Pixels>, cx: &mut Context<Self>) {
         if !self.selected.contains(&id) {
-            self.selected = Rc::new(HashSet::from([id]));
-            self.anchor = Some(id);
+            self.select_only(id);
         }
         let mut entries = vec![
             Entry::new("Play", Choice::PlayTrack(id)),
@@ -640,17 +812,11 @@ impl RootView {
                     Ok(())
                 })
             }
-            Choice::AddToPlaylist(id) => playlists::add_tracks(&self.db, id, &self.selected_ids())
-                .map(|()| {
-                    if let Some(playlist) = self.playlists.iter().find(|p| p.id == id) {
-                        self.status = format!("Added to “{}”", playlist.name).into();
-                    }
-                }),
-            Choice::RemoveFromPlaylist => self.open_playlist.map_or(Ok(()), |playlist| {
-                self.selected_ids()
-                    .into_iter()
-                    .try_for_each(|id| playlists::remove_track(&self.db, playlist, id))
-            }),
+            Choice::AddToPlaylist(id) => {
+                self.add_to_playlist(id, &self.selected_ids());
+                Ok(())
+            }
+            Choice::RemoveFromPlaylist => self.remove_selected(),
             Choice::MoveUp => self.move_selected(true),
             Choice::MoveDown => self.move_selected(false),
             Choice::NewPlaylist => playlists::create_manual(&self.db, "New playlist")
@@ -731,6 +897,7 @@ impl RootView {
         self.open_playlist = (self.open_playlist != Some(id)).then_some(id);
         self.selected = Rc::default();
         self.anchor = None;
+        self.lead = None;
         self.refresh_all();
         cx.notify();
     }
@@ -859,7 +1026,11 @@ impl RootView {
             Rc::make_mut(&mut self.selected).retain(|id| shown.contains(id));
         }
         self.anchor = self.anchor.filter(|id| shown.contains(id));
-        self.track_table.set_tracks(&self.tracks);
+        self.lead = self.lead.filter(|id| shown.contains(id));
+        let showing = Some((self.open_playlist, self.filter.clone()));
+        self.track_table
+            .set_tracks(&self.tracks, showing == self.shown);
+        self.shown = showing;
         self.player.set_pool(self.tracks.clone());
         let total = self.tracks.iter().filter_map(|track| track.duration_ms);
         self.total = Duration::from_millis(total.map(|ms| ms.max(0) as u64).sum());
@@ -871,8 +1042,8 @@ impl RootView {
         } else {
             let mut filter = self.filter.clone();
             filter.artist_id = None;
-            match query::tracks(&self.db, &filter) {
-                Ok(tracks) => tracks.len(),
+            match query::count(&self.db, &filter) {
+                Ok(count) => count,
                 Err(err) => {
                     self.status = format!("Query failed: {err}").into();
                     0
@@ -884,8 +1055,8 @@ impl RootView {
         } else {
             let mut filter = self.filter.clone();
             filter.album_id = None;
-            match query::tracks(&self.db, &filter) {
-                Ok(tracks) => tracks.len(),
+            match query::count(&self.db, &filter) {
+                Ok(count) => count,
                 Err(err) => {
                     self.status = format!("Query failed: {err}").into();
                     0
@@ -936,6 +1107,8 @@ impl Render for RootView {
             art: self.art.clone(),
             selected: self.selected.clone(),
             playing: self.player.current().map(|track| track.id),
+            reorder: self.manual_playlist().is_some(),
+            drop_line: self.dragging.line.filter(|_| cx.has_active_drag()),
         };
         let status = status_bar::Status {
             item_count: self.tracks.len(),
@@ -956,6 +1129,7 @@ impl Render for RootView {
                     .renaming
                     .as_ref()
                     .map(|renaming| (renaming.playlist, renaming.input.clone())),
+                drop_line: self.dragging.playlist.filter(|_| cx.has_active_drag()),
             };
             self.sidebar
                 .render(&theme, &self.filter, playlists, cover, cx)
@@ -992,6 +1166,69 @@ impl Render for RootView {
                 }
             }))
             .on_action(cx.listener(|view, _: &menu::EditTags, _, cx| view.edit_tags(cx)))
+            .on_action(cx.listener(|view, _: &menu::Undo, _, cx| view.undo(false, cx)))
+            .on_action(cx.listener(|view, _: &menu::Redo, _, cx| view.undo(true, cx)))
+            .on_action(cx.listener(|_, _: &menu::About, _, cx| cx.defer(about::open)))
+            .on_action(cx.listener(|view, _: &keys::Dismiss, window, cx| {
+                cx.stop_active_drag(window);
+                view.open_menu = None;
+                view.popup = None;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &keys::PlaySelected, _, cx| {
+                if let Some(id) = view.lead {
+                    view.control(|player| player.play_track(id), cx)
+                }
+            }))
+            .on_action(cx.listener(|view, _: &keys::RemoveSelected, _, cx| {
+                if let Err(err) = view.remove_selected() {
+                    view.status = format!("{err:#}").into();
+                }
+                view.refresh_playlists();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &keys::Up, _, cx| {
+                view.move_selection(|ix, _| ix.saturating_sub(1), false, cx)
+            }))
+            .on_action(cx.listener(|view, _: &keys::ExtendUp, _, cx| {
+                view.move_selection(|ix, _| ix.saturating_sub(1), true, cx)
+            }))
+            .on_action(cx.listener(|view, _: &keys::Down, _, cx| {
+                view.move_selection(|ix, _| ix + 1, false, cx)
+            }))
+            .on_action(cx.listener(|view, _: &keys::ExtendDown, _, cx| {
+                view.move_selection(|ix, _| ix + 1, true, cx)
+            }))
+            .on_action(cx.listener(|view, _: &keys::PageUp, _, cx| {
+                let page = view.track_table.page();
+                view.move_selection(move |ix, _| ix.saturating_sub(page), false, cx)
+            }))
+            .on_action(cx.listener(|view, _: &keys::ExtendPageUp, _, cx| {
+                let page = view.track_table.page();
+                view.move_selection(move |ix, _| ix.saturating_sub(page), true, cx)
+            }))
+            .on_action(cx.listener(|view, _: &keys::PageDown, _, cx| {
+                let page = view.track_table.page();
+                view.move_selection(move |ix, _| ix + page, false, cx)
+            }))
+            .on_action(cx.listener(|view, _: &keys::ExtendPageDown, _, cx| {
+                let page = view.track_table.page();
+                view.move_selection(move |ix, _| ix + page, true, cx)
+            }))
+            .on_action(
+                cx.listener(|view, _: &keys::First, _, cx| {
+                    view.move_selection(|_, _| 0, false, cx)
+                }),
+            )
+            .on_action(cx.listener(|view, _: &keys::ExtendFirst, _, cx| {
+                view.move_selection(|_, _| 0, true, cx)
+            }))
+            .on_action(cx.listener(|view, _: &keys::Last, _, cx| {
+                view.move_selection(|_, last| last, false, cx)
+            }))
+            .on_action(cx.listener(|view, _: &keys::ExtendLast, _, cx| {
+                view.move_selection(|_, last| last, true, cx)
+            }))
             .on_action(cx.listener(|view, _: &menu::SelectAll, _, cx| view.select_all(cx)))
             .on_action(cx.listener(|_, _: &menu::Preferences, _, cx| open_settings(cx)))
             .on_action(cx.listener(|_, _: &menu::ManageLibraries, _, cx| open_settings(cx)))
@@ -1062,7 +1299,6 @@ impl Render for RootView {
                 }),
             )
             .child(menubar::render(&theme, self.open_menu, cx))
-            .child(transport::render(&theme, &transport, &self.seek_bounds, cx))
             .child(
                 div()
                     .flex()
@@ -1072,12 +1308,18 @@ impl Render for RootView {
                     .children(sidebar)
                     .child(self.track_table.render(rows, empty)),
             )
+            .child(transport::render(&theme, &transport, &self.seek_bounds, cx))
             .child(status_bar::render(&theme, status, &self.volume_bounds, cx));
 
         if let Some(menu_ix) = self.open_menu {
             root = root
                 .child(menubar::render_backdrop(cx))
-                .child(menubar::render_dropdown(&theme, menu_ix, cx));
+                .child(menubar::render_dropdown(
+                    &theme,
+                    menu_ix,
+                    |command| self.enabled(command),
+                    cx,
+                ));
         }
 
         if let Some(popup) = &self.popup {

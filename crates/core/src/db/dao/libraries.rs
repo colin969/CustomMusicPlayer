@@ -44,6 +44,13 @@ fn find_by_name(conn: &Connection, name: &str) -> anyhow::Result<Option<i64>> {
     Ok(rows.next().transpose()?)
 }
 
+/// The library newly found albums get, or `None` if the user removed it.
+pub fn default_id(conn: &Connection) -> anyhow::Result<Option<i64>> {
+    let mut stmt = conn.prepare("SELECT id FROM libraries WHERE is_default = 1")?;
+    let mut rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+    Ok(rows.next().transpose()?)
+}
+
 /// Renames a library. Fails if the name is taken.
 pub fn rename(conn: &Connection, id: i64, name: &str) -> anyhow::Result<()> {
     conn.execute(

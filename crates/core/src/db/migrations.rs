@@ -30,6 +30,14 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: MIGRATION_2_PLAYLISTS,
     },
+    Migration {
+        version: 3,
+        sql: MIGRATION_3_DEFAULT_LIBRARY,
+    },
+    Migration {
+        version: 4,
+        sql: MIGRATION_4_PLAYLIST_ORDER,
+    },
 ];
 
 /// Brings the database up to the latest schema version.
@@ -351,6 +359,18 @@ CREATE TABLE playlist_tracks (
 CREATE INDEX idx_playlist_tracks_playlist ON playlist_tracks(playlist_id);
 "#;
 
+/// Migration 3: marks the library that newly found albums get, so that it can
+/// be renamed or removed like any other.
+const MIGRATION_3_DEFAULT_LIBRARY: &str = r#"
+ALTER TABLE libraries ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0;
+UPDATE libraries SET is_default = 1 WHERE name = 'Music' COLLATE NOCASE;
+"#;
+
+/// Migration 4: the user's order of the playlists. Ties sort by name.
+const MIGRATION_4_PLAYLIST_ORDER: &str = "
+ALTER TABLE playlists ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,7 +427,7 @@ mod tests {
         let db = Db::open_in_memory()?;
         let conn = db.lock();
 
-        assert_eq!(schema_version(&conn)?, 2);
+        assert_eq!(schema_version(&conn)?, MIGRATIONS.len() as i64);
 
         for table in EXPECTED_TABLES {
             assert!(
@@ -444,18 +464,22 @@ mod tests {
         {
             let db = Db::open(&path)?;
             let mut conn = db.lock();
-            assert_eq!(schema_version(&conn)?, 2);
+            assert_eq!(schema_version(&conn)?, MIGRATIONS.len() as i64);
             migrate(&mut conn)?;
-            assert_eq!(schema_version(&conn)?, 2);
+            assert_eq!(schema_version(&conn)?, MIGRATIONS.len() as i64);
         }
         {
             let db = Db::open(&path)?;
             let mut conn = db.lock();
             migrate(&mut conn)?;
-            assert_eq!(schema_version(&conn)?, 2);
+            assert_eq!(schema_version(&conn)?, MIGRATIONS.len() as i64);
             let rows: i64 =
                 conn.query_row("SELECT COUNT(*) FROM schema_version", [], |r| r.get(0))?;
-            assert_eq!(rows, 2, "applied migrations must not be recorded twice");
+            assert_eq!(
+                rows,
+                MIGRATIONS.len() as i64,
+                "applied migrations must not be recorded twice"
+            );
         }
         Ok(())
     }

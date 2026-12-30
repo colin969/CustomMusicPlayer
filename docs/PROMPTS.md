@@ -190,7 +190,7 @@ tasks done, test status, remaining visual deviations, and stop.
 
 ---
 
-## Phase E — Integration & QA (T23–T26)
+## Phase E — Integration & QA (T23–T28)
 
 ```
 Do Phase E of this Rust + GPUI desktop music player.
@@ -199,19 +199,14 @@ First read, in full: TOOLS.md, docs/TASKS.md (Phase E + "Visual QA"),
 docs/PLAN.md (§7 external changes, §8 UI) and docs/gpui/api-notes.md. Phases
 A–D are complete.
 
-Implement T23, T24, T25, T26 yourself; see "Who does the work" in
-docs/PROMPTS.md before using a subagent. T23 and T24 are independent; then T25;
-then T26.
+Implement T23 to T28 yourself, in order; see "Who does the work" in
+docs/PROMPTS.md before using a subagent. Do not build anything listed under "Out
+of scope for now" in docs/TASKS.md.
 
-Verification:
-- T23: core tests for changed/moved/retagged files against a temp tree, per
-  docs/PLAN.md §7 (including album-key metadata migration), plus a UI test that
-  rescan updates the table in place.
-- T24: FTS tests (title/artist/album/composer) plus a UI test of live filtering.
-- T25: headless screenshots of every view in both themes compared with
-  docs/reference/, plus scripts/sandbox-shot.sh; no critical deviations.
-- T26: UI tests for key bindings and keyboard navigation, an empty library, and
-  first run without a config file.
+Each task in docs/TASKS.md says how to verify it. UI behaviour is tested with
+the headless harness, including the drags. T25 and T23 change user data: test on
+copies in a temp folder, never on real music. Check the finished build with
+scripts/sandbox-shot.sh.
 
 Run `cargo test --workspace` and clippy after each task. Finish with
 /code-review on the phase's diff. Tick tasks in docs/TASKS.md as they pass. Do

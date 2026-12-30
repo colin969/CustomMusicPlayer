@@ -15,10 +15,7 @@ const FACET_HEADER: f32 = 22.0;
 
 /// Vertical centre of row `ix` in the Artist facet (row 0 is "All").
 fn artist_row_y(ix: usize) -> f32 {
-    MENU_BAR_HEIGHT
-        + TRANSPORT_HEIGHT
-        + FACET_HEADER
-        + Theme::light().row_height * (ix as f32 + 0.5)
+    MENU_BAR_HEIGHT + FACET_HEADER + Theme::light().row_height * (ix as f32 + 0.5)
 }
 
 fn library() -> TempDb {
@@ -128,11 +125,11 @@ fn long_albums_scroll_with_their_art() {
 fn track_row_y(ix: usize) -> f32 {
     let row = Theme::light().row_height;
     // Column header (row + 2) and album heading come first.
-    MENU_BAR_HEIGHT + TRANSPORT_HEIGHT + (row + 2.0) + row + row * (ix as f32 + 0.5)
+    MENU_BAR_HEIGHT + (row + 2.0) + row + row * (ix as f32 + 0.5)
 }
 
 const TRACK_X: f32 = 700.0;
-const TRANSPORT_Y: f32 = MENU_BAR_HEIGHT + TRANSPORT_HEIGHT / 2.0;
+const TRANSPORT_Y: f32 = HEIGHT - STATUS_BAR_HEIGHT - TRANSPORT_HEIGHT / 2.0;
 
 fn playing(ui: &Harness) -> Option<String> {
     ui.read(|r| r.player().current().map(|t| t.title.clone()))
@@ -209,7 +206,7 @@ fn library_filter_limits_the_table_and_what_plays() {
     let mut ui = Harness::new(db, Theme::light());
 
     // ASMR, Audiobook, Music, Soundtrack: the row above the art panel.
-    let y = HEIGHT - STATUS_BAR_HEIGHT - SIDEBAR_WIDTH - 11.0;
+    let y = HEIGHT - STATUS_BAR_HEIGHT - TRANSPORT_HEIGHT - SIDEBAR_WIDTH - 11.0;
     ui.click(60.0, y);
     assert_eq!(ui.read(|r| r.filter().library_ids.clone()), [soundtrack]);
     assert_eq!(ui.read(|r| r.tracks().len()), 2);
@@ -254,5 +251,8 @@ fn covers_are_drawn_in_the_table_and_the_panel() {
         red(SIDEBAR_WIDTH + 84.0, track_row_y(0) + 60.0),
         "thumbnail"
     );
-    assert!(red(134.0, HEIGHT - STATUS_BAR_HEIGHT - 134.0), "panel");
+    assert!(
+        red(134.0, HEIGHT - STATUS_BAR_HEIGHT - TRANSPORT_HEIGHT - 134.0),
+        "panel"
+    );
 }

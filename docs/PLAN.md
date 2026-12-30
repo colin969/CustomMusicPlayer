@@ -24,7 +24,8 @@ Build a native Linux executable that:
    resolved live).
 
 Explicitly out of scope (for now): streaming services, ReplayGain analysis,
-video, device sync. Gapless/crossfade and playlists are in scope (§4.5, §6).
+video, device sync, crossfade, media keys and (for now) a general search box.
+Gapless playback and playlists are in scope (§4.5, §6).
 
 ---
 
@@ -36,7 +37,7 @@ video, device sync. Gapless/crossfade and playlists are in scope (§4.5, §6).
 | Language | Rust (stable) | Requirement. |
 | Database | **SQLite** (WAL mode) | Relational + indexed queries + transactions; far more than enough for a 100k-track library. |
 | Metadata read/write | `lofty` | De-facto Rust tag library (ID3v2/Vorbis/MP4/FLAC). |
-| Audio decode/output | `rodio` (+ `symphonia` codecs via rodio features) | Simple, correct playback; gapless/crossfade configurable. |
+| Audio decode/output | `rodio` (+ `symphonia` codecs via rodio features) | Simple, correct playback; gapless configurable. |
 | Theming | Style-token layer + JSON themes; ship light & dark | Themeable by design, user-customizable. |
 | Playlists | Manual + dynamic (saved filters) | Both kinds required. |
 | App-owned metadata | Stored **only in SQLite** (volume offsets, library tags) | Keeps tag files untouched; survives retags. |
@@ -119,7 +120,8 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE libraries (
     id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    is_default INTEGER NOT NULL DEFAULT 0  -- given to newly found albums (Music)
 );
 -- seeded: Music, Soundtrack, Audiobook, ASMR (user-extensible)
 
@@ -229,7 +231,8 @@ CREATE TABLE playlists (
     kind TEXT NOT NULL CHECK (kind IN ('manual','dynamic')),
     filter_json TEXT,                 -- dynamic: serialized FilterState
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0  -- order in the sidebar
 );
 CREATE TABLE playlist_tracks (
     playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
@@ -398,13 +401,14 @@ assume files never change on disk.**
   first pass; a `notify`-crate watcher is a later enhancement.
 - **App-owned metadata survives external retags**: because albums are keyed by
   `(title, album artists)`, a re-tag that leaves identity unchanged keeps its
-  offset + library tags. If identity *changes* (title/artist edited externally),
-  Rescan migrates the app metadata to the new key when the key doesn't already
-  exist; if both old and new keys would collide, it keeps the old one and flags
-  it for the user.
+  offset + library tags. If a whole album is renamed it keeps its settings; if
+  its new name is an album that already exists, the two merge and the existing
+  album's settings win.
+- **Moved files** keep their track, and with it playlists and offsets, when the
+  match is certain (T23).
 
-This means: fast startup (no rescan by default), no lost offsets, and an
-explicit, predictable reconciliation path.
+The app also rescans in the background at every start. Unchanged files are only
+checked by time and size, so this is quick and the window is usable meanwhile.
 
 ---
 
@@ -414,7 +418,6 @@ explicit, predictable reconciliation path.
 
 ```
 ┌ Menu bar: File Edit View Playback Library Help ────────────────┐
-│ [transport bar: prev/play/pause/stop/next | seek bar | output]│
 ├───────────────┬───────────────────────────────────────────────┤
 │ Artist facet  │  Album-grouped tracklist table                 │
 │ (album artist)│   [album art][album artist / album title]      │
@@ -430,6 +433,7 @@ explicit, predictable reconciliation path.
 │ Library multi-│                                                │
 │ select filter │                                                │
 ├───────────────┴───────────────────────────────────────────────┤
+│ [transport bar: stop/pause/play/prev/next | seek bar]         │
 │ [album art]  Status bar: N items | Playing: … | total length   │
 │              FLAC | 1797 kbps | 48000 Hz | Stereo | 3:09/3:33  │
 └────────────────────────────────────────────────────────────────┘
@@ -439,7 +443,9 @@ Components:
 
 - **MenuBar** — `cx.set_menus` with File/Edit/View/Playback/Library/Help and
   matching actions + key bindings.
-- **TransportBar** — buttons + seek slider + output selector dropdown.
+- **TransportBar** — buttons + seek slider. Sits directly above the status bar,
+  unlike in foobar, so the seek slider is next to the playing time (user's
+  choice, 2026-12-30). Output selector dropdown: later.
 - **ArtistFacet / AlbumFacet** — virtualized lists with counts, `All (N)` rows.
 - **LibraryFilter** — multiselect (checkbox list) of libraries; drives
   `FilterState.library_ids`.
@@ -485,7 +491,9 @@ Components:
 
 - Seeded `Music`, `Soundtrack`, `Audiobook`, `ASMR`; users can add/rename/remove
   libraries.
-- New tracks from scan → their album gets `Music` (default) automatically.
+- New tracks from scan → their album gets the default library automatically.
+  That is `Music`, also after renaming it. If the user removes it, new albums
+  get no library and only show under "All".
   (Existing unchanged albums keep their tags.)
 - UI: multiselect list in the sidebar; the set of selected libraries is part of
   `FilterState` and scopes the tracklist *and* shuffle/playback.
@@ -501,7 +509,7 @@ Components:
 ```
 $XDG_CONFIG_HOME/custom-music-player/config.toml   # library roots, UI prefs,
                                                    # restore-filter-on-startup,
-                                                   # gapless/crossfade settings
+                                                   # gapless setting
 $XDG_CONFIG_HOME/custom-music-player/themes/*.json # themes (light, dark, custom)
 $XDG_DATA_HOME/custom-music-player/library.db      # SQLite (WAL + -shm/-wal)
 $XDG_CACHE_HOME/custom-music-player/covers/        # extracted + thumbnail art
@@ -512,8 +520,11 @@ $XDG_CACHE_HOME/custom-music-player/covers/        # extracted + thumbnail art
 ## 11. Decisions made / still open
 
 Resolved: show **everything** by default (no library filter); tag editor
-**writes back** to files; **gapless/crossfade** are configurable; **playlists**
+**writes back** to files; **gapless** is configurable; **playlists**
 (manual + dynamic) are in scope; **light + dark** themes both ship, JSON-based.
+
+Decided on 2026-12-30: no crossfade, media keys or general search box for now;
+drag and drop for playlists; undo covers tag edits only (docs/TASKS.md, Phase E).
 
 Provisional choices, made while building T22:
 1. **Library roots**: built as a native folder picker (also in `config.toml`).
@@ -535,7 +546,7 @@ Granular, agent-sized tasks with per-task verification are in
 5. **Read UI** — track table (grouped), artist/album facets, album art, status
    bar, themed.
 6. **Playback** — rodio engine, transport, seek, queue + shuffle, **gain
-   offsets** (song > album), gapless/crossfade options.
+   offsets** (song > album), gapless option.
 7. **Libraries** — seeded tags, default Music on scan, multiselect filter
    scoping list + shuffle, filter persistence.
 8. **Playlists** — manual + dynamic (saved filters); playback scoping.
@@ -543,4 +554,4 @@ Granular, agent-sized tasks with per-task verification are in
    album-key migration.
 10. **Rescan & reconcile** — mtime/size diff, missing-file soft-delete, metadata
     migration.
-11. **Polish** — menus/keybindings, config persistence, search (FTS).
+11. **Polish** — drag and drop, undo, keyboard use, launcher, large libraries.

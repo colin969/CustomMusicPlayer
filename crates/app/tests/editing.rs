@@ -9,7 +9,8 @@ use core::config::{Config, SavedState};
 use core::db::TempDb;
 use core::db::dao::{albums, libraries};
 use core::metadata;
-use core::playlists::PlaylistKind;
+use core::playlists::{self, PlaylistKind};
+use core::query;
 use core::queue::RepeatMode;
 use gpui::Modifiers;
 use std::path::Path;
@@ -20,7 +21,7 @@ const X: f32 = 700.0;
 
 /// Centre of track `ix` of the first album in the table.
 fn track_y(ix: usize) -> f32 {
-    MENU_BAR_HEIGHT + TRANSPORT_HEIGHT + (ROW + 2.0) + ROW + ROW * (ix as f32 + 0.5)
+    MENU_BAR_HEIGHT + (ROW + 2.0) + ROW + ROW * (ix as f32 + 0.5)
 }
 
 /// Centre of entry `ix` of a context menu opened at `y`.
@@ -36,7 +37,7 @@ fn field_y(ix: usize) -> f32 {
 /// Centre of the "+" in the playlist header, for a sidebar with `playlists`
 /// playlists and the four standard libraries plus "All".
 fn add_playlist_y(playlists: usize) -> f32 {
-    let art_top = HEIGHT - STATUS_BAR_HEIGHT - SIDEBAR_WIDTH - 1.0;
+    let art_top = HEIGHT - STATUS_BAR_HEIGHT - TRANSPORT_HEIGHT - SIDEBAR_WIDTH - 1.0;
     let library_section = 1.0 + 22.0 + ROW * 5.0;
     art_top - library_section - ROW * playlists as f32 - 11.0
 }
@@ -259,7 +260,7 @@ fn playlists_are_created_named_reordered_and_deleted() {
 fn a_playlist_from_a_filter_follows_the_library() {
     let mut ui = Harness::new(library(), Theme::light());
     // First artist: Aki.
-    ui.click(60.0, MENU_BAR_HEIGHT + TRANSPORT_HEIGHT + 22.0 + ROW * 1.5);
+    ui.click(60.0, MENU_BAR_HEIGHT + 22.0 + ROW * 1.5);
     assert_eq!(titles(&ui).len(), 3);
     let y = add_playlist_y(0);
     ui.click(SIDEBAR_WIDTH - 17.0, y);
@@ -334,7 +335,7 @@ fn volume_modes_and_filter_come_back_after_a_restart() {
         SavedState::default(),
         Some(saved),
     );
-    ui.click(60.0, MENU_BAR_HEIGHT + TRANSPORT_HEIGHT + 22.0 + ROW * 1.5);
+    ui.click(60.0, MENU_BAR_HEIGHT + 22.0 + ROW * 1.5);
     ui.dispatch(menu::ToggleShuffle);
     ui.dispatch(menu::CycleRepeat);
     ui.advance(Duration::from_millis(500));
@@ -349,4 +350,400 @@ fn volume_modes_and_filter_come_back_after_a_restart() {
     // By default the app starts with the whole library.
     let fresh = Harness::with_services(library(), Theme::light(), Config::default(), state, None);
     assert_eq!(titles(&fresh).len(), 5);
+}
+
+#[test]
+fn libraries_can_be_added_renamed_and_removed() {
+    let mut ui = Harness::new(library(), Theme::light());
+    let names = |ui: &Harness| -> Vec<String> {
+        let list = libraries::list(&ui.db.db().lock()).unwrap();
+        list.into_iter().map(|(_, name)| name).collect()
+    };
+    // Library `ix` in the window, which has no music folders.
+    let row = |ix: usize| 310.0 + 28.0 * ix as f32;
+    let remove_x = 473.0;
+    ui.dispatch(menu::ManageLibraries);
+    ui.enter_dialog();
+    ui.click(50.0, row(4)); // Add library
+    ui.type_text("Podcasts");
+    ui.key("enter");
+    ui.screenshot("settings-libraries");
+    assert_eq!(
+        names(&ui),
+        ["ASMR", "Audiobook", "Music", "Podcasts", "Soundtrack"]
+    );
+
+    ui.click(100.0, row(0));
+    ui.key("ctrl-a");
+    ui.type_text("Sleep");
+    ui.key("enter");
+    assert!(names(&ui).contains(&"Sleep".into()) && !names(&ui).contains(&"ASMR".into()));
+    // A name that is taken is refused.
+    ui.key("ctrl-a");
+    ui.type_text("Music");
+    ui.key("enter");
+    assert!(names(&ui).contains(&"Sleep".into()));
+
+    ui.click(remove_x, row(3));
+    assert!(names(&ui).contains(&"Podcasts".into()), "asks first");
+    ui.click(remove_x, row(3));
+    assert!(!names(&ui).contains(&"Podcasts".into()));
+    assert_eq!(titles(&ui).len(), 5);
+}
+
+/// A manual playlist "Mix" with every track, and an empty one after it.
+fn with_playlists() -> (Harness, i64, i64) {
+    let db = library();
+    let ids: Vec<i64> = query::tracks(db.db(), &Default::default())
+        .unwrap()
+        .iter()
+        .map(|track| track.id)
+        .collect();
+    let mix = playlists::create_manual(db.db(), "Mix").unwrap();
+    playlists::add_tracks(db.db(), mix, &ids).unwrap();
+    let empty = playlists::create_manual(db.db(), "Empty").unwrap();
+    (Harness::new(db, Theme::light()), mix, empty)
+}
+
+/// Vertical centre of playlist `ix` of `count` in the sidebar.
+fn playlist_y(ix: usize, count: usize) -> f32 {
+    add_playlist_y(count) + ROW * (ix as f32 + 1.0)
+}
+
+fn members(ui: &Harness, playlist: i64) -> usize {
+    playlists::resolve(ui.db.db(), playlist).unwrap().len()
+}
+
+#[test]
+fn tracks_are_dragged_onto_manual_playlists_only() {
+    let (mut ui, _, empty) = with_playlists();
+    playlists::create_dynamic(ui.db.db(), "Live", &Default::default()).unwrap();
+    ui.update_root(|root, cx| root.library_changed(cx));
+
+    // Two selected tracks go together.
+    ui.click(X, track_y(0));
+    ui.click_with(X, track_y(2), Modifiers::shift());
+    let target = (60.0, playlist_y(1, 3));
+    ui.drag_hold((X, track_y(1)), target);
+    ui.screenshot("drag-to-playlist");
+    ui.drop_at(target);
+    assert_eq!(members(&ui, empty), 3);
+    assert!(ui.read(|r| r.status().contains("Added to “Empty”")));
+    assert_eq!(ui.read(|r| r.selection().len()), 3, "a drag is not a click");
+
+    // A track outside the selection goes alone.
+    ui.drag_hold((X, track_y(1)), target);
+    ui.key("escape");
+    ui.drop_at(target);
+    assert_eq!(members(&ui, empty), 3, "cancelled");
+
+    // A dynamic playlist takes nothing, and neither does the library table.
+    let live = (60.0, playlist_y(2, 3));
+    ui.drag_hold((X, track_y(0)), live);
+    ui.drop_at(live);
+    assert_eq!(ui.read(|r| r.playlists().len()), 3);
+    let before = titles(&ui);
+    ui.drag_hold((X, track_y(0)), (X, track_y(2)));
+    ui.drop_at((X, track_y(2)));
+    assert_eq!(titles(&ui), before);
+}
+
+#[test]
+fn an_unselected_track_is_dragged_alone() {
+    let (mut ui, _, empty) = with_playlists();
+    ui.click(X, track_y(0));
+    let target = (60.0, playlist_y(1, 2));
+    ui.drag_hold((X, track_y(2)), target);
+    ui.drop_at(target);
+    assert_eq!(members(&ui, empty), 1);
+    assert_eq!(ui.read(|r| r.selection()[0].title.clone()), "Alpha 3");
+}
+
+#[test]
+fn dragging_reorders_the_open_playlist() {
+    let (mut ui, _, _) = with_playlists();
+    ui.click(60.0, playlist_y(0, 2));
+    let first = titles(&ui)[0].clone();
+    // To the lower half of the third row: after it.
+    let to = (X, track_y(2) + ROW * 0.3);
+    ui.drag_hold((X, track_y(0)), to);
+    ui.screenshot("drag-reorder");
+    ui.drop_at(to);
+    assert_eq!(titles(&ui)[..3], ["Alpha 2", "Alpha 3", first.as_str()]);
+    // The first two together, below everything.
+    ui.click(X, track_y(0));
+    ui.click_with(X, track_y(1), Modifiers::shift());
+    ui.drag_hold((X, track_y(0)), (X, 700.0));
+    ui.drop_at((X, 700.0));
+    assert_eq!(titles(&ui)[3..], ["Alpha 2", "Alpha 3"]);
+    assert_eq!(titles(&ui)[0], first);
+}
+
+#[test]
+fn dragging_near_the_edge_scrolls_the_table() {
+    let db = TempDb::new().unwrap();
+    seed_album(&db, "Long", "Aki", 80);
+    let ids: Vec<i64> = query::tracks(db.db(), &Default::default())
+        .unwrap()
+        .iter()
+        .map(|track| track.id)
+        .collect();
+    let mix = playlists::create_manual(db.db(), "Mix").unwrap();
+    playlists::add_tracks(db.db(), mix, &ids).unwrap();
+    let mut ui = Harness::new(db, Theme::light());
+    ui.click(60.0, playlist_y(0, 1));
+    let edge = (X, HEIGHT - STATUS_BAR_HEIGHT - TRANSPORT_HEIGHT - 3.0);
+    ui.drag_hold((X, track_y(0)), edge);
+    for _ in 0..200 {
+        ui.advance(std::time::Duration::from_millis(16));
+    }
+    ui.drop_at(edge);
+    let titles = titles(&ui);
+    let at = titles.iter().position(|title| title == "Long 1").unwrap();
+    assert!(at > 60, "landed at {at}");
+}
+
+#[test]
+fn playlists_are_dragged_into_a_new_order() {
+    let (mut ui, mix, empty) = with_playlists();
+    let to = (60.0, playlist_y(0, 2) - ROW * 0.3);
+    ui.drag_hold((60.0, playlist_y(1, 2)), to);
+    ui.screenshot("drag-playlist");
+    ui.drop_at(to);
+    let ids: Vec<i64> = ui.read(|r| r.playlists().iter().map(|p| p.id).collect());
+    assert_eq!(ids, [empty, mix]);
+}
+
+#[test]
+fn the_keyboard_moves_extends_plays_and_removes() {
+    let (mut ui, mix, _) = with_playlists();
+    let selection = |ui: &Harness| {
+        ui.read(|r| {
+            r.selection()
+                .iter()
+                .map(|t| t.title.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    ui.key("down");
+    assert_eq!(selection(&ui), ["Alpha 1"]);
+    ui.key("down");
+    ui.key("shift-down");
+    assert_eq!(selection(&ui), ["Alpha 2", "Alpha 3"]);
+    ui.key("shift-up");
+    ui.key("shift-up");
+    assert_eq!(selection(&ui), ["Alpha 1", "Alpha 2"]);
+    ui.key("delete");
+    assert_eq!(titles(&ui).len(), 5, "the library is not a playlist");
+    ui.key("end");
+    ui.key("enter");
+    let last = titles(&ui)[4].clone();
+    let playing = ui.read(|r| r.player().current().map(|t| t.title.clone()));
+    assert_eq!(playing, Some(last));
+
+    ui.click(60.0, playlist_y(0, 2));
+    ui.key("home");
+    ui.key("down");
+    ui.key("delete");
+    assert_eq!(members(&ui, mix), 4);
+    assert_eq!(selection(&ui), ["Alpha 3"], "the next one takes its place");
+
+    // While naming a playlist, keys belong to the text.
+    ui.click(X, track_y(0));
+    ui.right_click(60.0, playlist_y(0, 2));
+    ui.click(90.0, entry_y(playlist_y(0, 2), 0));
+    ui.key("delete");
+    ui.key("down");
+    ui.type_text("Z");
+    ui.key("enter");
+    assert_eq!(ui.read(|r| r.playlists()[0].name.clone()), "Z");
+    assert_eq!(members(&ui, mix), 4);
+}
+
+#[test]
+fn the_view_follows_the_keyboard() {
+    let db = TempDb::new().unwrap();
+    for n in 0..30 {
+        seed_album(&db, &format!("Album {n:02}"), "Aki", 4);
+    }
+    let mut ui = Harness::new(db, Theme::light());
+    ui.key("home");
+    for _ in 0..3 {
+        ui.key("pagedown");
+    }
+    ui.screenshot("keys-page");
+    let title = |ui: &Harness| ui.read(|r| r.selection()[0].title.clone());
+    // About five of these albums fit on screen.
+    let ix = ui.read(|r| {
+        let id = r.selected();
+        r.tracks().iter().position(|t| Some(t.id) == id).unwrap()
+    });
+    assert!((30..=60).contains(&ix), "three pages down is track {ix}");
+    ui.key("end");
+    ui.screenshot("keys-end");
+    assert_eq!(title(&ui), "Album 29 4");
+}
+
+#[test]
+fn tag_edits_are_undone_and_redone() {
+    let (mut ui, dir) = with_files(2);
+    let title = |n: u32| {
+        core::metadata::read(&dir.join(format!("{n}.flac")))
+            .unwrap()
+            .title
+    };
+    ui.click(X, track_y(0));
+    ui.key("alt-enter");
+    ui.enter_dialog();
+    ui.click(300.0, field_y(1)); // Track Title
+    ui.key("ctrl-a");
+    ui.type_text("Changed");
+    // In a text field this must not undo tag edits.
+    ui.key("ctrl-z");
+    ui.key("enter");
+    ui.leave_dialog();
+    assert_eq!(title(1), "Changed");
+
+    ui.click(60.0, MENU_BAR_HEIGHT / 2.0);
+    ui.screenshot("edit-menu");
+    ui.key("escape");
+    ui.key("ctrl-z");
+    assert_eq!(title(1), "Song 1");
+    assert_eq!(titles(&ui)[0], "Song 1");
+    assert!(ui.read(|r| r.status().starts_with("Undone")));
+    ui.key("ctrl-z"); // nothing left
+    ui.key("ctrl-shift-z");
+    assert_eq!(title(1), "Changed");
+    assert_eq!(titles(&ui)[0], "Changed");
+}
+
+#[test]
+fn an_edit_can_be_undone_after_closing_the_editor_early() {
+    let (mut ui, dir) = with_files(2);
+    ui.click(X, track_y(0));
+    ui.key("alt-enter");
+    ui.enter_dialog();
+    ui.click(300.0, field_y(1));
+    ui.key("ctrl-a");
+    ui.type_text("Changed");
+    ui.keys_at_once(&["enter", "escape"]);
+    ui.leave_dialog();
+    assert!(!ui.dialog_open());
+    assert_eq!(titles(&ui)[0], "Changed");
+    ui.key("ctrl-z");
+    assert_eq!(metadata::read(&dir.join("1.flac")).unwrap().title, "Song 1");
+}
+
+#[test]
+fn moving_up_at_the_edge_scrolls_by_one_row() {
+    let db = TempDb::new().unwrap();
+    seed_album(&db, "Long", "Aki", 80);
+    let mut ui = Harness::new(db, Theme::light());
+    ui.scroll_down(X, 400.0, ROW * 30.0);
+    let top = MENU_BAR_HEIGHT + ROW + 2.0 + ROW / 2.0;
+    let number = |ui: &Harness| ui.read(|r| r.selection()[0].track_number.unwrap());
+    ui.click(X, top);
+    let before = number(&ui);
+    ui.key("up");
+    ui.click(X, top);
+    assert_eq!(number(&ui), before - 1);
+}
+
+#[test]
+fn a_rescan_updates_the_table_in_place() {
+    let (mut ui, dir) = with_files(3);
+    ui.click(X, track_y(1));
+    let id = ui.read(|r| r.selected());
+    std::fs::create_dir(dir.join("moved")).unwrap();
+    std::fs::rename(dir.join("2.flac"), dir.join("moved/two.flac")).unwrap();
+    let tags = core::metadata::TagEdits {
+        title: Some("Retagged".into()),
+        ..Default::default()
+    };
+    core::metadata::write(&dir.join("3.flac"), &tags).unwrap();
+    ui.key("f5");
+    assert_eq!(titles(&ui), ["Song 1", "Song 2", "Retagged"]);
+    assert_eq!(ui.read(|r| r.selected()), id, "still the same track");
+    assert!(ui.read(|r| r.status().contains("1 moved")));
+}
+
+#[test]
+fn about_opens_and_closes() {
+    let mut ui = Harness::new(library(), Theme::light());
+    ui.dispatch(menu::About);
+    ui.enter_dialog();
+    ui.screenshot("about");
+    ui.key("escape");
+    assert!(!ui.dialog_open());
+}
+
+/// Pictures of every view for the visual check, `qa-<theme>-<view>.png`.
+#[test]
+fn every_view_in_both_themes() {
+    for name in ["light", "dark"] {
+        let db = library();
+        let cover = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/cover.png");
+        let dir = common::album_dir(&db, "Alpha", "Aki");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(cover, dir.join("cover.png")).unwrap();
+        let mix = playlists::create_manual(db.db(), "Mix").unwrap();
+        let ids: Vec<i64> = query::tracks(db.db(), &Default::default())
+            .unwrap()
+            .iter()
+            .map(|track| track.id)
+            .collect();
+        playlists::add_tracks(db.db(), mix, &ids).unwrap();
+        playlists::create_dynamic(db.db(), "Live", &Default::default()).unwrap();
+        let mut ui = Harness::new(db, ui_theme(name));
+        let shot = |ui: &mut Harness, view: &str| {
+            ui.screenshot(&format!("qa-{name}-{view}"));
+        };
+        ui.double_click(X, track_y(1));
+        ui.move_mouse(X, track_y(2)); // hover
+        shot(&mut ui, "main");
+        ui.click(160.0, MENU_BAR_HEIGHT / 2.0);
+        shot(&mut ui, "menu");
+        ui.key("escape");
+        ui.click(60.0, playlist_y(0, 2));
+        ui.right_click(X, track_y(1));
+        shot(&mut ui, "popup");
+        ui.key("escape");
+        let to = (X, track_y(2) + ROW * 0.3);
+        ui.drag_hold((X, track_y(0)), to);
+        shot(&mut ui, "drag");
+        ui.key("escape");
+        ui.drop_at(to);
+
+        ui.dispatch(menu::Preferences);
+        ui.enter_dialog();
+        shot(&mut ui, "settings");
+        ui.key("escape");
+        ui.leave_dialog();
+        ui.dispatch(menu::About);
+        ui.enter_dialog();
+        shot(&mut ui, "about");
+        ui.key("escape");
+        ui.leave_dialog();
+
+        // Real files, which the editor needs, in the smallest window.
+        let db = TempDb::new().unwrap();
+        let config = Config {
+            library_roots: vec![common::real_files(&db, 3)],
+            ..Default::default()
+        };
+        let state = SavedState::default();
+        let mut ui = Harness::sized(db, ui_theme(name), config, state, None, (900.0, 600.0));
+        shot(&mut ui, "small");
+        ui.key("ctrl-a");
+        ui.key("alt-enter");
+        ui.enter_dialog();
+        shot(&mut ui, "editor");
+    }
+}
+
+fn ui_theme(name: &str) -> Theme {
+    match name {
+        "dark" => Theme::dark(),
+        _ => Theme::light(),
+    }
 }
