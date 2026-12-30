@@ -144,20 +144,20 @@ fixes them. Do not fold visual fixes into the QA agent's job.
 
 ## Phase C — Playback
 
-### T11 — Queue, shuffle, repeat (pure logic)
+### ✅ T11 — Queue, shuffle, repeat (pure logic)
 - `PlaybackQueue`: snapshot of `Vec<track_id>`, cursor, next/prev, Fisher–Yates
   shuffle with an injectable/seedable RNG, repeat off/all/one.
 - Verify: unit tests — seeded shuffle deterministic; repeat-one stays; prev
   boundary behavior.
 
-### T12 — Audio output via rodio
+### ✅ T12 — Audio output via rodio
 - Engine: `OutputStream` + `Sink`; decode via symphonia-backed `Decoder`;
   `set_volume(master * db_to_linear(effective_gain))` per track.
 - Transport state machine (Stopped/Playing/Paused), elapsed timer, seek.
 - Verify: decode smoke test (generate a WAV in memory, assert samples decode);
   manual listen check via a generated tone file.
 
-### T13 — Gapless / crossfade configuration
+### ✅ T13 — Gapless / crossfade configuration
 - Config keys `gapless_enabled`, `crossfade_ms`; engine reads them and applies
   at minimum gapless (pre-decode next track); crossfade DSP may start minimal.
 - Verify: config round-trip test; manual check that toggling gapless works on

@@ -158,7 +158,9 @@ You are the orchestrator for Phase D of a Rust + GPUI desktop music player.
 Repo: /home/deck/hdd/Data/Projects/CustomMusicPlayer (a git repo).
 
 First read, in full: docs/TASKS.md (Phase D + "Visual QA agent" sections),
-docs/PLAN.md (§8 UI, §9 libraries, §10 config), and docs/gpui/api-notes.md.
+docs/PLAN.md (§8 UI, §9 libraries, §10 config), docs/BACKEND_API.md (the
+backend + theme API contract your subagents will call — have subagents read it
+too), and docs/gpui/api-notes.md.
 Assume Phases A–C are complete and tested.
 
 Your job is tasks T14 through T22 from docs/TASKS.md — the full UI. You do NOT
@@ -167,9 +169,11 @@ write the code yourself.
 Operating rules:
 1. Delegate each task to a subagent with the `task` tool:
    agent_type = "general-purpose", model = "deepseek/deepseek-flash".
-   Pass each subagent: task ID, Verify step + dependencies, relevant paths.
-   Instruct it to implement ONLY that task, follow docs/PLAN.md, use the theme
-   tokens (never hardcode colors), and run its own Verify step.
+   Keep each subagent prompt LEAN — pass only: the task ID, its Verify step +
+   dependencies, and the exact file paths it may touch. Instruct it to read
+   docs/BACKEND_API.md and the relevant docs/PLAN.md + docs/gpui sections
+   itself; do NOT re-type API signatures into the prompt. Implement ONLY that
+   task, use the theme tokens (never hardcode colors), run its own Verify step.
 2. Ordering: T14 (shell) first. Then roughly in order T15, T16, T17, T18,
    T19, T20, T21, T22 — T15–T17 and T19/T20/T21 can overlap where independent
    (check docs/TASKS.md dependencies); T22 near the end. Parallelize where
