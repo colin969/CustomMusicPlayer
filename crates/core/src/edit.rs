@@ -27,7 +27,7 @@ pub struct LibraryEdits {
     pub track_gain_db: Option<Option<f64>>,
     /// Volume offset of the tracks' albums.
     pub album_gain_db: Option<Option<f64>>,
-    /// Libraries to add the tracks' albums to (`true`) or take them out of.
+    /// Libraries to add the tracks to (`true`) or take them out of.
     pub libraries: Vec<(i64, bool)>,
 }
 
@@ -45,13 +45,10 @@ pub struct Outcome {
 #[derive(Debug)]
 pub struct Step {
     tracks: Vec<Before>,
-    /// Settings of the albums the tracks were moved into: other tracks may
-    /// have been there already.
-    albums: Vec<(i64, AlbumSettings)>,
+    /// Volume offsets of the albums the tracks were moved into: other tracks
+    /// may have been there already.
+    albums: Vec<(i64, Option<f64>)>,
 }
-
-/// Volume offset and libraries.
-type AlbumSettings = (Option<f64>, Vec<i64>);
 
 /// Two changes must not rewrite the same file at once.
 static BUSY: Mutex<()> = Mutex::new(());
@@ -79,7 +76,9 @@ struct Before {
 #[derive(Debug, Clone, PartialEq)]
 struct Settings {
     track_gain_db: Option<f64>,
-    album: Option<AlbumSettings>,
+    libraries: Vec<i64>,
+    /// Volume offset of the album, if the track is in one.
+    album_gain_db: Option<Option<f64>>,
 }
 
 impl Settings {
@@ -87,20 +86,20 @@ impl Settings {
         let Some(track) = tracks::find_by_id(conn, track_id)? else {
             return Ok(None);
         };
-        let album = match track.album_id {
-            Some(id) => Some(album_settings(conn, id)?),
+        let album_gain_db = match track.album_id {
+            Some(id) => Some(album_gain(conn, id)?),
             None => None,
         };
         Ok(Some(Self {
             track_gain_db: track.song_gain_db,
-            album,
+            libraries: tracks::libraries_for(conn, track_id)?,
+            album_gain_db,
         }))
     }
 }
 
-fn album_settings(conn: &Connection, id: i64) -> anyhow::Result<AlbumSettings> {
-    let gain = albums::by_id(conn, id)?.and_then(|album| album.album_gain_db);
-    Ok((gain, albums::libraries_for(conn, id)?))
+fn album_gain(conn: &Connection, id: i64) -> anyhow::Result<Option<f64>> {
+    Ok(albums::by_id(conn, id)?.and_then(|album| album.album_gain_db))
 }
 
 /// The albums the tracks are in now.
@@ -175,7 +174,7 @@ fn store_all(conn: &Connection, written: &[Written]) -> anyhow::Result<()> {
 
 fn step(
     before: Vec<(i64, Settings)>,
-    albums: Vec<(i64, AlbumSettings)>,
+    albums: Vec<(i64, Option<f64>)>,
     written: Vec<Written>,
 ) -> Option<Step> {
     let mut tags: HashMap<i64, _> = written
@@ -218,21 +217,23 @@ pub fn apply(db: &Db, edits: &[TrackEdit], app: &LibraryEdits) -> anyhow::Result
             tracks::set_gain(&conn, edit.track_id, gain)?;
         }
     }
-    let mut albums_before = Vec::new();
-    for album_id in albums_of(&conn, edits.iter().map(|edit| edit.track_id))? {
-        albums_before.push((album_id, album_settings(&conn, album_id)?));
-        if let Some(gain) = app.album_gain_db {
-            albums::set_gain(&conn, album_id, gain)?;
-        }
-        if !app.libraries.is_empty() {
-            let mut ids = albums::libraries_for(&conn, album_id)?;
+    if !app.libraries.is_empty() {
+        for edit in edits {
+            let mut ids = tracks::libraries_for(&conn, edit.track_id)?;
             for (library, member) in &app.libraries {
                 ids.retain(|id| id != library);
                 if *member {
                     ids.push(*library);
                 }
             }
-            albums::set_libraries(&conn, album_id, &ids)?;
+            tracks::set_libraries(&conn, edit.track_id, &ids)?;
+        }
+    }
+    let mut albums_before = Vec::new();
+    for album_id in albums_of(&conn, edits.iter().map(|edit| edit.track_id))? {
+        albums_before.push((album_id, album_gain(&conn, album_id)?));
+        if let Some(gain) = app.album_gain_db {
+            albums::set_gain(&conn, album_id, gain)?;
         }
     }
     let changed = !written.is_empty() || *app != LibraryEdits::default();
@@ -277,7 +278,7 @@ pub fn undo(db: &Db, step_back: &Step) -> anyhow::Result<Outcome> {
     for (id, _) in &step_back.albums {
         let conn = db.lock();
         if albums::by_id(&conn, *id)?.is_some() {
-            albums_now.push((*id, album_settings(&conn, *id)?));
+            albums_now.push((*id, album_gain(&conn, *id)?));
         }
     }
     let written = write_all(files, &mut errors);
@@ -292,27 +293,24 @@ pub fn undo(db: &Db, step_back: &Step) -> anyhow::Result<Outcome> {
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    let set_album = |id: i64, (gain, members): &AlbumSettings| -> anyhow::Result<()> {
-        albums::set_gain(&conn, id, *gain)?;
-        // Without libraries that were removed since.
-        let members = members.iter().copied().filter(|id| known.contains(id));
-        albums::set_libraries(&conn, id, &members.collect::<Vec<_>>())
-    };
     if !targets.is_empty() {
-        for (id, settings) in &step_back.albums {
-            if albums::by_id(&conn, *id)?.is_some() {
-                set_album(*id, settings)?;
-            }
+        for (id, gain) in &step_back.albums {
+            albums::set_gain(&conn, *id, *gain)?;
         }
     }
     let mut done = HashSet::new();
     for before in targets {
-        tracks::set_gain(&conn, before.track_id, before.settings.track_gain_db)?;
+        let settings = &before.settings;
+        tracks::set_gain(&conn, before.track_id, settings.track_gain_db)?;
+        // Without libraries that were removed since.
+        let members = settings.libraries.iter().copied();
+        let members: Vec<i64> = members.filter(|id| known.contains(id)).collect();
+        tracks::set_libraries(&conn, before.track_id, &members)?;
         let album = tracks::find_by_id(&conn, before.track_id)?.and_then(|track| track.album_id);
-        if let (Some(album), Some(settings)) = (album, &before.settings.album)
+        if let (Some(album), Some(gain)) = (album, settings.album_gain_db)
             && done.insert(album)
         {
-            set_album(album, settings)?;
+            albums::set_gain(&conn, album, gain)?;
         }
     }
     Ok(Outcome {
@@ -464,6 +462,26 @@ mod tests {
     }
 
     #[test]
+    fn one_track_of_an_album_can_change_libraries() {
+        let (db, rows) = library();
+        let asmr = libraries::find_or_create(&db.db().lock(), "ASMR").unwrap();
+        let before = state(&db);
+        let settings = LibraryEdits {
+            libraries: vec![(asmr, true)],
+            ..Default::default()
+        };
+        let done = apply(db.db(), &edit(&rows[1..2], TagEdits::default()), &settings).unwrap();
+        let filter = FilterState {
+            library_ids: vec![asmr],
+            ..Default::default()
+        };
+        let found = query::tracks(db.db(), &filter).unwrap();
+        assert_eq!(found.iter().map(|r| r.id).collect::<Vec<_>>(), [rows[1].id]);
+        undo(db.db(), &done.step.unwrap()).unwrap();
+        assert_eq!(state(&db), before);
+    }
+
+    #[test]
     fn a_failing_file_is_reported_and_the_rest_is_saved() {
         let (db, rows) = library();
         std::fs::remove_file(&rows[1].path).unwrap();
@@ -507,7 +525,7 @@ mod tests {
         all(db)
             .into_iter()
             .map(|row| {
-                let ids = albums::libraries_for(&db.db().lock(), row.album_id.unwrap()).unwrap();
+                let ids = tracks::libraries_for(&db.db().lock(), row.id).unwrap();
                 let meta = metadata::read(Path::new(&row.path)).unwrap();
                 let cover = metadata::extract_cover(Path::new(&row.path)).unwrap();
                 (

@@ -200,7 +200,12 @@ fn library_filter_limits_the_table_and_what_plays() {
         let id = libraries::find_or_create(&conn, "Soundtrack").unwrap();
         let beta = core::scan::album_key("Beta", &["Bo".into()]);
         let beta = albums::by_key(&conn, &beta).unwrap().unwrap();
-        albums::set_libraries(&conn, beta, &[id]).unwrap();
+        conn.execute(
+            "UPDATE track_libraries SET library_id = ?1
+             WHERE track_id IN (SELECT id FROM tracks WHERE album_id = ?2)",
+            [id, beta],
+        )
+        .unwrap();
         id
     };
     let mut ui = Harness::new(db, Theme::light());

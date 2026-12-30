@@ -44,7 +44,7 @@ fn find_by_name(conn: &Connection, name: &str) -> anyhow::Result<Option<i64>> {
     Ok(rows.next().transpose()?)
 }
 
-/// The library newly found albums get, or `None` if the user removed it.
+/// The library tracks of new albums get, or `None` if the user removed it.
 pub fn default_id(conn: &Connection) -> anyhow::Result<Option<i64>> {
     let mut stmt = conn.prepare("SELECT id FROM libraries WHERE is_default = 1")?;
     let mut rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
@@ -60,7 +60,7 @@ pub fn rename(conn: &Connection, id: i64, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Deletes a library. Its albums stay, without this tag.
+/// Deletes a library. Its tracks stay, without this tag.
 pub fn delete(conn: &Connection, id: i64) -> anyhow::Result<()> {
     conn.execute("DELETE FROM libraries WHERE id = ?1", params![id])?;
     Ok(())

@@ -445,14 +445,13 @@ pub fn seed_album(db: &TempDb, title: &str, artist: &str, count: i32) -> i64 {
             cover_path: None,
             cover_hash: None,
             album_artists: vec![artist.into()],
-            libraries: vec![music],
         },
     )
     .unwrap();
     for n in 1..=count {
         let filename = format!("{n:02}.flac");
         let dir = album_dir(db, title, artist).display().to_string();
-        tracks::insert(
+        let id = tracks::insert(
             &conn,
             &TrackUpsert {
                 path: format!("{dir}/{filename}"),
@@ -484,6 +483,7 @@ pub fn seed_album(db: &TempDb, title: &str, artist: &str, count: i32) -> i64 {
             },
         )
         .unwrap();
+        tracks::set_libraries(&conn, id, &[music]).unwrap();
     }
     album_id
 }

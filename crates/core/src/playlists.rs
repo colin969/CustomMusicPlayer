@@ -383,7 +383,6 @@ mod tests {
                 cover_path: None,
                 cover_hash: None,
                 album_artists: vec!["Seed Artist".to_string()],
-                libraries: vec![library_id],
             },
         )?;
         let mut tracks = Vec::new();
@@ -396,6 +395,9 @@ mod tests {
                 title,
                 index as i32 + 1,
             )?);
+        }
+        for id in &tracks {
+            crate::db::dao::tracks::set_libraries(&conn, *id, &[library_id])?;
         }
         Ok(Seeded {
             album_id,
@@ -460,7 +462,9 @@ mod tests {
 
         let new_track = {
             let conn = db.lock();
-            insert_track(&conn, seeded.album_id, "/music/epsilon.flac", "Epsilon", 5)?
+            let id = insert_track(&conn, seeded.album_id, "/music/epsilon.flac", "Epsilon", 5)?;
+            crate::db::dao::tracks::set_libraries(&conn, id, &[seeded.library_id])?;
+            id
         };
 
         let second = resolve(db, playlist)?;

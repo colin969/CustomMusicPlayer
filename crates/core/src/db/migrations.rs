@@ -38,6 +38,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 4,
         sql: MIGRATION_4_PLAYLIST_ORDER,
     },
+    Migration {
+        version: 5,
+        sql: MIGRATION_5_TRACK_LIBRARIES,
+    },
 ];
 
 /// Brings the database up to the latest schema version.
@@ -371,6 +375,21 @@ const MIGRATION_4_PLAYLIST_ORDER: &str = "
 ALTER TABLE playlists ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// Migration 5: libraries hold tracks instead of whole albums. Every track
+/// starts in the libraries its album was in.
+const MIGRATION_5_TRACK_LIBRARIES: &str = "
+CREATE TABLE track_libraries (
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+    PRIMARY KEY (track_id, library_id)
+) WITHOUT ROWID;
+INSERT INTO track_libraries (track_id, library_id)
+    SELECT t.id, al.library_id
+    FROM tracks t JOIN album_libraries al ON al.album_id = t.album_id;
+CREATE INDEX idx_track_libraries_lib ON track_libraries(library_id);
+DROP TABLE album_libraries;
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,7 +400,7 @@ mod tests {
         "artists",
         "albums",
         "album_artists",
-        "album_libraries",
+        "track_libraries",
         "tracks",
         "track_artists",
         "track_search",
@@ -396,7 +415,7 @@ mod tests {
         "idx_tracks_title",
         "idx_album_artists_artist",
         "idx_track_artists_artist",
-        "idx_album_libraries_lib",
+        "idx_track_libraries_lib",
         "idx_playlist_tracks_playlist",
     ];
 
@@ -454,6 +473,28 @@ mod tests {
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         assert_eq!(libraries, ["Music", "Soundtrack", "Audiobook", "ASMR"]);
+        Ok(())
+    }
+
+    #[test]
+    fn tracks_take_over_the_libraries_of_their_album() -> anyhow::Result<()> {
+        let conn = Connection::open_in_memory()?;
+        for migration in &MIGRATIONS[..4] {
+            conn.execute_batch(migration.sql)?;
+        }
+        conn.execute_batch(
+            "INSERT INTO albums (id, key, title) VALUES (1, 'a', 'A'), (2, 'b', 'B');
+             INSERT INTO album_libraries (album_id, library_id) VALUES (1, 1), (1, 3), (2, 2);
+             INSERT INTO tracks (id, path, dir, filename, album_id, title, added_at, updated_at)
+             VALUES (1, '1', '', '', 1, '', 0, 0), (2, '2', '', '', 1, '', 0, 0),
+                    (3, '3', '', '', 2, '', 0, 0);",
+        )?;
+        conn.execute_batch(MIGRATIONS[4].sql)?;
+        let rows: Vec<(i64, i64)> = conn
+            .prepare("SELECT track_id, library_id FROM track_libraries ORDER BY 1, 2")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(rows, [(1, 1), (1, 3), (2, 1), (2, 3), (3, 2)]);
         Ok(())
     }
 

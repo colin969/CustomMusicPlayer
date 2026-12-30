@@ -16,10 +16,10 @@ pub fn linear_to_db(linear: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::db::TempDb;
-    use crate::db::dao::{albums, libraries, tracks};
+    use crate::db::dao::{albums, tracks};
     use crate::query::{self, FilterState};
 
-    fn album_upsert(key: &str, lib: i64) -> albums::AlbumUpsert {
+    fn album_upsert(key: &str) -> albums::AlbumUpsert {
         albums::AlbumUpsert {
             key: key.to_string(),
             title: format!("Album {key}"),
@@ -29,7 +29,6 @@ mod tests {
             cover_path: None,
             cover_hash: None,
             album_artists: vec!["Artist".to_string()],
-            libraries: vec![lib],
         }
     }
 
@@ -68,8 +67,7 @@ mod tests {
         let tmp = TempDb::new()?;
         {
             let conn = tmp.db().lock();
-            let lib = libraries::find_or_create(&conn, "Music")?;
-            let album_id = albums::find_or_create(&conn, &album_upsert("gain-album", lib))?;
+            let album_id = albums::find_or_create(&conn, &album_upsert("gain-album"))?;
             albums::set_gain(&conn, album_id, album_gain)?;
             let track_id =
                 tracks::insert(&conn, &track_upsert(album_id, "/music/one.flac", "One"))?;

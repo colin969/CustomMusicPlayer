@@ -311,6 +311,47 @@ fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
     })
 }
 
+/// Replaces the libraries the track is in.
+pub fn set_libraries(conn: &Connection, track_id: i64, library_ids: &[i64]) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM track_libraries WHERE track_id = ?1",
+        params![track_id],
+    )?;
+    for library_id in library_ids {
+        tx.execute(
+            "INSERT OR IGNORE INTO track_libraries (track_id, library_id) VALUES (?1, ?2)",
+            params![track_id, library_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Ids of the libraries the track is in, in ascending order.
+pub fn libraries_for(conn: &Connection, track_id: i64) -> anyhow::Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT library_id FROM track_libraries WHERE track_id = ?1 ORDER BY library_id",
+    )?;
+    let ids = stmt.query_map(params![track_id], |row| row.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The libraries all tracks of an album are in, or `None` if they differ or
+/// there are no tracks.
+pub fn common_libraries(conn: &Connection, album_id: i64) -> anyhow::Result<Option<Vec<i64>>> {
+    let mut stmt = conn.prepare_cached("SELECT id FROM tracks WHERE album_id = ?1")?;
+    let ids = stmt.query_map(params![album_id], |row| row.get::<_, i64>(0))?;
+    let mut common = None;
+    for id in ids {
+        let libraries = libraries_for(conn, id?)?;
+        if *common.get_or_insert_with(|| libraries.clone()) != libraries {
+            return Ok(None);
+        }
+    }
+    Ok(common)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

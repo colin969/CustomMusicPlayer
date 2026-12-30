@@ -119,8 +119,8 @@ fn filter_clauses(
     if include_libs && !filter.library_ids.is_empty() {
         let placeholders = vec!["?"; filter.library_ids.len()].join(", ");
         sql.push_str(&format!(
-            " AND EXISTS (SELECT 1 FROM album_libraries al \
-             WHERE al.album_id = a.id AND al.library_id IN ({placeholders}))"
+            " AND t.id IN (SELECT track_id FROM track_libraries \
+             WHERE library_id IN ({placeholders}))"
         ));
         for library_id in &filter.library_ids {
             params.push(Value::Integer(*library_id));
@@ -339,7 +339,7 @@ mod tests {
         track_c_distinctive: i64,
     }
 
-    fn album_upsert(key: &str, title: &str, artists: &[&str], libs: &[i64]) -> AlbumUpsert {
+    fn album_upsert(key: &str, title: &str, artists: &[&str]) -> AlbumUpsert {
         AlbumUpsert {
             key: key.to_string(),
             title: title.to_string(),
@@ -349,7 +349,6 @@ mod tests {
             cover_path: None,
             cover_hash: None,
             album_artists: artists.iter().map(|s| s.to_string()).collect(),
-            libraries: libs.to_vec(),
         }
     }
 
@@ -427,22 +426,13 @@ mod tests {
         let lib_music = libraries::find_or_create(&conn, "Music")?;
         let lib_soundtrack = libraries::find_or_create(&conn, "Soundtrack")?;
 
-        let album_a = albums::find_or_create(
-            &conn,
-            &album_upsert("album-a", "Album A", &["Artist One"], &[lib_music]),
-        )?;
-        let album_b = albums::find_or_create(
-            &conn,
-            &album_upsert("album-b", "Album B", &["Artist Two"], &[lib_soundtrack]),
-        )?;
+        let album_a =
+            albums::find_or_create(&conn, &album_upsert("album-a", "Album A", &["Artist One"]))?;
+        let album_b =
+            albums::find_or_create(&conn, &album_upsert("album-b", "Album B", &["Artist Two"]))?;
         let album_c = albums::find_or_create(
             &conn,
-            &album_upsert(
-                "album-c",
-                "Album C",
-                &["Artist Three", "Artist Four"],
-                &[lib_music, lib_soundtrack],
-            ),
+            &album_upsert("album-c", "Album C", &["Artist Three", "Artist Four"]),
         )?;
 
         let artist_one = crate::db::dao::artists::find_or_create(&conn, "Artist One")?;
@@ -506,6 +496,18 @@ mod tests {
             &[],
         )?;
 
+        for (album, library) in [
+            (album_a, lib_music),
+            (album_b, lib_soundtrack),
+            (album_c, lib_music),
+            (album_c, lib_soundtrack),
+        ] {
+            conn.execute(
+                "INSERT INTO track_libraries (track_id, library_id)
+                 SELECT id, ?2 FROM tracks WHERE album_id = ?1",
+                [album, library],
+            )?;
+        }
         drop(conn);
 
         Ok(Seeded {
@@ -599,6 +601,28 @@ mod tests {
         };
         let rows = tracks(seeded.tmp.db(), &filter)?;
         assert_eq!(titles(&rows), ["B Disc One", "B Disc Two"]);
+        Ok(())
+    }
+
+    #[test]
+    fn library_filter_can_split_an_album() -> anyhow::Result<()> {
+        let seeded = seed()?;
+        let db = seeded.tmp.db();
+        tracks::set_libraries(&db.lock(), seeded.track_a_two, &[])?;
+        let filter = FilterState {
+            library_ids: vec![seeded.lib_music],
+            ..Default::default()
+        };
+        assert_eq!(
+            titles(&super::tracks(db, &filter)?),
+            ["A One", "C Distinctive", "C Other"]
+        );
+        assert_eq!(count(db, &filter)?, 3);
+        let album = &albums(db, &filter)?[0];
+        assert_eq!((album.id, album.count), (seeded.album_a, 1));
+        let artist = &artists(db, &filter)?;
+        let artist = artist.iter().find(|a| a.id == seeded.artist_one);
+        assert_eq!(artist.map(|a| a.count), Some(1));
         Ok(())
     }
 

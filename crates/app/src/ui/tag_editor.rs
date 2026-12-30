@@ -229,20 +229,20 @@ fn load(db: &Db, tracks: &[(i64, PathBuf)]) -> anyhow::Result<Loaded> {
 
     let conn = db.lock();
     let mut track_gains = Vec::new();
+    let mut memberships = Vec::new();
     let mut album_ids = Vec::new();
     for (id, _) in tracks {
         if let Some(track) = core::db::dao::tracks::find_by_id(&conn, *id)? {
             track_gains.push(track.song_gain_db);
+            memberships.push(core::db::dao::tracks::libraries_for(&conn, *id)?);
             album_ids.extend(track.album_id);
         }
     }
     album_ids.sort_unstable();
     album_ids.dedup();
     let mut album_gains = Vec::new();
-    let mut memberships = Vec::new();
     for id in &album_ids {
         album_gains.push(albums::by_id(&conn, *id)?.and_then(|album| album.album_gain_db));
-        memberships.push(albums::libraries_for(&conn, *id)?);
     }
     let libraries = libraries::list(&conn)?
         .into_iter()
@@ -587,7 +587,7 @@ impl TagEditor {
                             .child(div().min_w(px(0.0)).truncate().child(value.clone())),
                     );
                 }
-                content = content.child(note("Libraries of the album"));
+                content = content.child(note("Libraries"));
                 for (ix, (_, name, before, now)) in form.libraries.iter().enumerate() {
                     let check = now.map(Check::from).unwrap_or(*before);
                     content = content.child(

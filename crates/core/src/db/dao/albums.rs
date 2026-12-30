@@ -1,5 +1,4 @@
-//! DAO for the `albums` table and its join tables (`album_artists`,
-//! `album_libraries`).
+//! DAO for the `albums` table and `album_artists`.
 
 use std::collections::HashSet;
 
@@ -21,8 +20,7 @@ pub struct Album {
     pub cover_hash: Option<String>,
 }
 
-/// Values used to create an album together with its ordered album artists and
-/// library memberships.
+/// Values used to create an album together with its ordered album artists.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlbumUpsert {
     pub key: String,
@@ -33,14 +31,13 @@ pub struct AlbumUpsert {
     pub cover_path: Option<String>,
     pub cover_hash: Option<String>,
     pub album_artists: Vec<String>,
-    pub libraries: Vec<i64>,
 }
 
 /// Returns the id of the album with `key`, creating the album (plus its
-/// `album_artists` and `album_libraries` rows) in one transaction when absent.
+/// `album_artists` rows) in one transaction when absent.
 ///
 /// An existing album is returned untouched: app-owned fields such as
-/// `album_gain_db`, cover metadata and library tags are never clobbered.
+/// `album_gain_db` and cover metadata are never clobbered.
 pub fn find_or_create(conn: &Connection, upsert: &AlbumUpsert) -> anyhow::Result<i64> {
     let tx = conn.unchecked_transaction()?;
     if let Some(id) = by_key(&tx, &upsert.key)? {
@@ -77,22 +74,12 @@ pub fn find_or_create(conn: &Connection, upsert: &AlbumUpsert) -> anyhow::Result
         }
     }
 
-    let mut seen_libraries = HashSet::new();
-    for library_id in &upsert.libraries {
-        if seen_libraries.insert(*library_id) {
-            tx.execute(
-                "INSERT INTO album_libraries (album_id, library_id) VALUES (?1, ?2)",
-                params![album_id, library_id],
-            )?;
-        }
-    }
-
     tx.commit()?;
     Ok(album_id)
 }
 
 /// Gives an album a new identity, keeping its id and with it everything that
-/// refers to it: volume offset, libraries and saved filters.
+/// refers to it: volume offset and saved filters.
 pub fn rename(
     conn: &Connection,
     album_id: i64,
@@ -157,39 +144,6 @@ pub fn set_gain(conn: &Connection, album_id: i64, gain_db: Option<f64>) -> anyho
     Ok(())
 }
 
-/// Replaces the album's library memberships with `library_ids`.
-pub fn set_libraries(conn: &Connection, album_id: i64, library_ids: &[i64]) -> anyhow::Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "DELETE FROM album_libraries WHERE album_id = ?1",
-        params![album_id],
-    )?;
-    let mut seen = HashSet::new();
-    for library_id in library_ids {
-        if seen.insert(*library_id) {
-            tx.execute(
-                "INSERT INTO album_libraries (album_id, library_id) VALUES (?1, ?2)",
-                params![album_id, library_id],
-            )?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-/// Lists the album's library ids ordered by library id.
-pub fn libraries_for(conn: &Connection, album_id: i64) -> anyhow::Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT library_id FROM album_libraries WHERE album_id = ?1 ORDER BY library_id",
-    )?;
-    let rows = stmt.query_map(params![album_id], |row| row.get::<_, i64>(0))?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
-}
-
 /// Lists the album's artist names ordered by their `position`.
 pub fn album_artists(conn: &Connection, album_id: i64) -> anyhow::Result<Vec<String>> {
     let mut stmt = conn.prepare(
@@ -224,9 +178,8 @@ fn album_from_row(row: &Row<'_>) -> rusqlite::Result<Album> {
 mod tests {
     use super::*;
     use crate::db::TempDb;
-    use crate::db::dao::libraries;
 
-    fn upsert(key: &str, artists: &[&str], libs: &[i64]) -> AlbumUpsert {
+    fn upsert(key: &str, artists: &[&str]) -> AlbumUpsert {
         AlbumUpsert {
             key: key.to_string(),
             title: "Album Title".to_string(),
@@ -236,7 +189,6 @@ mod tests {
             cover_path: None,
             cover_hash: None,
             album_artists: artists.iter().map(|s| s.to_string()).collect(),
-            libraries: libs.to_vec(),
         }
     }
 
@@ -244,9 +196,8 @@ mod tests {
     fn create_album_with_ordered_artists() -> anyhow::Result<()> {
         let tmp = TempDb::new()?;
         let conn = tmp.db().lock();
-        let music = libraries::find_or_create(&conn, "Music")?;
 
-        let id = find_or_create(&conn, &upsert("key-1", &["A", "B"], &[music]))?;
+        let id = find_or_create(&conn, &upsert("key-1", &["A", "B"]))?;
         assert_eq!(by_key(&conn, "key-1")?, Some(id));
         assert_eq!(by_key(&conn, "missing")?, None);
 
@@ -276,8 +227,6 @@ mod tests {
             .collect::<Result<_, _>>()?;
         assert_eq!(names, ["A", "B"]);
 
-        assert_eq!(libraries_for(&conn, id)?, [music]);
-
         let album = by_id(&conn, id)?.expect("album row");
         assert_eq!(album.key, "key-1");
         assert_eq!(album.title, "Album Title");
@@ -292,47 +241,14 @@ mod tests {
     fn find_or_create_is_idempotent_and_preserves_app_metadata() -> anyhow::Result<()> {
         let tmp = TempDb::new()?;
         let conn = tmp.db().lock();
-        let music = libraries::find_or_create(&conn, "Music")?;
-        let soundtrack = libraries::find_or_create(&conn, "Soundtrack")?;
 
-        let id = find_or_create(&conn, &upsert("key-1", &["A", "B"], &[music]))?;
+        let id = find_or_create(&conn, &upsert("key-1", &["A", "B"]))?;
         set_gain(&conn, id, Some(-6.5))?;
-        set_libraries(&conn, id, &[soundtrack])?;
 
-        let again = find_or_create(&conn, &upsert("key-1", &["C"], &[music]))?;
+        let again = find_or_create(&conn, &upsert("key-1", &["C"]))?;
         assert_eq!(again, id);
         assert_eq!(album_artists(&conn, id)?, ["A", "B"]);
-        assert_eq!(libraries_for(&conn, id)?, [soundtrack]);
         assert_eq!(by_id(&conn, id)?.unwrap().album_gain_db, Some(-6.5));
-        Ok(())
-    }
-
-    #[test]
-    fn set_libraries_replaces_rows() -> anyhow::Result<()> {
-        let tmp = TempDb::new()?;
-        let conn = tmp.db().lock();
-        let music = libraries::find_or_create(&conn, "Music")?;
-        let soundtrack = libraries::find_or_create(&conn, "Soundtrack")?;
-        let audiobook = libraries::find_or_create(&conn, "Audiobook")?;
-
-        let id = find_or_create(&conn, &upsert("key-1", &["A"], &[music]))?;
-        assert_eq!(libraries_for(&conn, id)?, [music]);
-
-        set_libraries(&conn, id, &[soundtrack, audiobook])?;
-        assert_eq!(libraries_for(&conn, id)?, [soundtrack, audiobook]);
-
-        set_libraries(&conn, id, &[audiobook])?;
-        assert_eq!(libraries_for(&conn, id)?, [audiobook]);
-
-        set_libraries(&conn, id, &[])?;
-        assert!(libraries_for(&conn, id)?.is_empty());
-
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM album_libraries WHERE album_id = ?1",
-            params![id],
-            |r| r.get(0),
-        )?;
-        assert_eq!(count, 0);
         Ok(())
     }
 
@@ -341,7 +257,7 @@ mod tests {
         let tmp = TempDb::new()?;
         let conn = tmp.db().lock();
 
-        let id = find_or_create(&conn, &upsert("key-1", &["A"], &[]))?;
+        let id = find_or_create(&conn, &upsert("key-1", &["A"]))?;
         assert_eq!(by_id(&conn, id)?.unwrap().album_gain_db, None);
 
         set_gain(&conn, id, Some(-3.25))?;
@@ -356,9 +272,8 @@ mod tests {
     fn deleting_album_cascades_to_join_tables() -> anyhow::Result<()> {
         let tmp = TempDb::new()?;
         let conn = tmp.db().lock();
-        let music = libraries::find_or_create(&conn, "Music")?;
 
-        let id = find_or_create(&conn, &upsert("key-1", &["A", "B"], &[music]))?;
+        let id = find_or_create(&conn, &upsert("key-1", &["A", "B"]))?;
         conn.execute("DELETE FROM albums WHERE id = ?1", params![id])?;
 
         let join_artists: i64 = conn.query_row(
@@ -366,13 +281,7 @@ mod tests {
             params![id],
             |r| r.get(0),
         )?;
-        let join_libraries: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM album_libraries WHERE album_id = ?1",
-            params![id],
-            |r| r.get(0),
-        )?;
         assert_eq!(join_artists, 0);
-        assert_eq!(join_libraries, 0);
 
         // Artist rows themselves are shared and must survive the cascade.
         let artists_left: i64 = conn.query_row("SELECT COUNT(*) FROM artists", [], |r| r.get(0))?;
