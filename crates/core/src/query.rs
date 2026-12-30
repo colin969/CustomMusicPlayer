@@ -13,6 +13,7 @@ use crate::db::Db;
 /// `artist_id` matches the album artist (the sidebar "Artist" facet).
 /// `album_id` matches a single album. A track matches `library_ids`
 /// when it is in at least one of them, or in every one with `all_libraries`.
+/// Tracks in any of `excluded_library_ids` never match.
 /// `search` is an FTS query string (empty = no search).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FilterState {
@@ -21,6 +22,9 @@ pub struct FilterState {
     pub library_ids: Vec<i64>,
     #[serde(default)]
     pub all_libraries: bool,
+    /// Tracks in any of these are left out, whatever else matches.
+    #[serde(default)]
+    pub excluded_library_ids: Vec<i64>,
     pub search: String,
 }
 
@@ -132,6 +136,16 @@ fn filter_clauses(
              WHERE library_id IN ({placeholders}))"
         ));
         for library_id in &filter.library_ids {
+            params.push(Value::Integer(*library_id));
+        }
+    }
+    if include_libs && !filter.excluded_library_ids.is_empty() {
+        let placeholders = vec!["?"; filter.excluded_library_ids.len()].join(", ");
+        sql.push_str(&format!(
+            " AND t.id NOT IN (SELECT track_id FROM track_libraries \
+             WHERE library_id IN ({placeholders}))"
+        ));
+        for library_id in &filter.excluded_library_ids {
             params.push(Value::Integer(*library_id));
         }
     }
@@ -636,6 +650,35 @@ mod tests {
     }
 
     #[test]
+    fn excluded_libraries_are_left_out() -> anyhow::Result<()> {
+        let seeded = seed()?;
+        let db = seeded.tmp.db();
+        // Album A is in Music, B in Soundtrack and C in both.
+        let filter = |wanted: &[i64], all_libraries| FilterState {
+            library_ids: wanted.to_vec(),
+            all_libraries,
+            excluded_library_ids: vec![seeded.lib_soundtrack],
+            ..Default::default()
+        };
+        let music = [seeded.lib_music];
+        for filter in [filter(&music, false), filter(&music, true)] {
+            assert_eq!(titles(&tracks(db, &filter)?), ["A One", "A Two"]);
+            assert_eq!(count(db, &filter)?, 2);
+            assert_eq!(albums(db, &filter)?.len(), 1);
+        }
+
+        // On its own it leaves everything else, even what is in no library.
+        let id = tracks(db, &filter(&[], false))?[0].id;
+        db.lock()
+            .execute("DELETE FROM track_libraries WHERE track_id = ?1", [id])?;
+        assert_eq!(
+            titles(&tracks(db, &filter(&[], false))?),
+            ["A One", "A Two"]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn library_filter_matches_any_or_all_and_empty_means_everything() -> anyhow::Result<()> {
         let seeded = seed()?;
         let db = seeded.tmp.db();
@@ -684,9 +727,10 @@ mod tests {
         every.library_ids.clear();
         assert_eq!(tracks(db, &every)?.len(), all.len());
 
-        // Filters saved before there was a choice match any.
+        // Filters saved before there was a choice match any and exclude none.
         let old = r#"{"artist_id":null,"album_id":null,"library_ids":[1],"search":""}"#;
-        assert!(!serde_json::from_str::<FilterState>(old)?.all_libraries);
+        let old = serde_json::from_str::<FilterState>(old)?;
+        assert!(!old.all_libraries && old.excluded_library_ids.is_empty());
         Ok(())
     }
 

@@ -341,6 +341,9 @@ Known differences from foobar: no spectrum display or output device list, and
 ### ✅ Power menu and AND/OR library filter (user's requests, 2026-12-30)
 - **AND/OR**: `FilterState.all_libraries`. Also kept in playlists made from the
   filter; older ones match any.
+- **Excluded libraries**: `FilterState.excluded_library_ids`. In the power menu,
+  left click or the key toggles a tick, right click a cross; either replaces the
+  other. A cross wins over AND/OR.
 - **Power menu** (Ctrl+P, `ui/power.rs`), floating so that the list updates
   behind it. To add an option, extend `Act` and `items`.
 - **Sidebar**: the library list became one row that opens the menu.

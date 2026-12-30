@@ -659,6 +659,9 @@ impl RootView {
     /// Stops filtering by a library that was deleted.
     pub fn forget_library(&mut self, id: i64) {
         self.filter.library_ids.retain(|library| *library != id);
+        self.filter
+            .excluded_library_ids
+            .retain(|library| *library != id);
     }
 
     pub fn db(&self) -> &Db {

@@ -18,7 +18,7 @@ macro_rules! icons {
 }
 
 icons![
-    "stop", "pause", "play", "previous", "next", "shuffle", "repeat", "check"
+    "stop", "pause", "play", "previous", "next", "shuffle", "repeat", "check", "cross"
 ];
 
 impl AssetSource for Assets {

@@ -245,6 +245,27 @@ fn library_filter_limits_the_table_and_what_plays() {
     ui.click(60.0, y);
     ui.key("a");
     assert_eq!(ui.read(|r| r.tracks().len()), 6);
+
+    // Right click leaves a library out, also straight from wanted.
+    let row = |ix: usize| {
+        (
+            WIDTH / 2.0,
+            MENU_BAR_HEIGHT + 40.0 + 33.0 + 26.0 * ix as f32 + 13.0,
+        )
+    };
+    let (x, y) = row(3);
+    ui.right_click(x, y);
+    assert_eq!(ui.read(|r| r.tracks().len()), 4);
+    ui.click(x, y);
+    assert_eq!(ui.read(|r| r.tracks().len()), 2);
+    ui.right_click(x, y);
+    assert_eq!(ui.read(|r| r.tracks().len()), 4);
+    let filter = ui.read(|r| r.filter().clone());
+    assert!(filter.library_ids.is_empty());
+    assert_eq!(filter.excluded_library_ids, [soundtrack]);
+    ui.key("a");
+    assert_eq!(ui.read(|r| r.tracks().len()), 6);
+
     // Back to the first page, where 4 does nothing.
     ui.key("backspace");
     ui.key("4");

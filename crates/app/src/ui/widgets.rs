@@ -13,6 +13,8 @@ pub enum Check {
     On,
     /// On for some of the edited tracks only.
     Mixed,
+    /// Left out, in the library filter.
+    Crossed,
 }
 
 impl From<bool> for Check {
@@ -34,6 +36,7 @@ pub fn check_box(theme: &Theme, check: Check) -> Div {
     match check {
         Check::Off => mark,
         Check::On => mark.child(svg().path("icons/check.svg").size_full().text_color(text)),
+        Check::Crossed => mark.child(svg().path("icons/cross.svg").size_full().text_color(text)),
         Check::Mixed => mark.child(div().size(px(6.0)).bg(text)),
     }
 }

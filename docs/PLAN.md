@@ -303,6 +303,7 @@ struct FilterState {
     album_id: Option<i64>,       // sidebar "Album" facet
     library_ids: Vec<i64>,       // active libraries (empty = all)
     all_libraries: bool,         // in all of them, not just any
+    excluded_library_ids: Vec<i64>, // leave out tracks in any of these
     search: String,              // FTS query (empty = none)
 }
 ```
@@ -468,7 +469,8 @@ Components:
 - **Power menu** (`ui/power.rs`, Ctrl+P) — a floating tree of options picked with
   single keys; the user names the keys. It takes every key while open. Esc
   closes, Backspace goes back a level. So far: `L` library filter, with 1–9 and 0
-  (then with Ctrl) to toggle libraries, `O` for AND/OR and `A` for no filter.
+  (then with Ctrl) to toggle libraries (right click leaves one out),
+  `O` for AND/OR and `A` for no filter.
 - **TrackTable** — `uniform_list`-style virtualized rows mixing two row types:
   album group headers (art thumbnail + "album artist / album title") and track
   rows with columns Artist | # | Title | Album | Year | Bitrate | Length.

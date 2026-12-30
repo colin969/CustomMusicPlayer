@@ -5,13 +5,13 @@
 
 use core::query::FilterState;
 use gpui::{
-    ClickEvent, Context, InteractiveElement, IntoElement, Keystroke, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    ClickEvent, Context, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
 use super::RootView;
 use super::menubar::MENU_BAR_HEIGHT;
-use super::widgets::check_box;
+use super::widgets::{Check, check_box};
 use crate::theme::Theme;
 
 const WIDTH: f32 = 380.0;
@@ -45,8 +45,11 @@ impl Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Act {
     Open(Page),
+    /// Between wanted and no matter.
     ToggleLibrary(i64),
-    /// Between any and all of the ticked libraries.
+    /// Between left out and no matter.
+    ExcludeLibrary(i64),
+    /// Between any and all of the wanted libraries.
     ToggleMatch,
     AllLibraries,
 }
@@ -61,8 +64,10 @@ struct Item {
     label: SharedString,
     /// Current value, on the right.
     value: SharedString,
-    checked: Option<bool>,
+    checked: Option<Check>,
     act: Act,
+    /// On right click.
+    alt_act: Option<Act>,
 }
 
 impl Item {
@@ -73,6 +78,7 @@ impl Item {
             value: SharedString::default(),
             checked: None,
             act,
+            alt_act: None,
         }
     }
 
@@ -99,8 +105,9 @@ fn items(page: Page, libraries: &[(i64, String)], filter: &FilterState) -> Vec<I
                 key: library_key(ix),
                 label: name.clone().into(),
                 value: SharedString::default(),
-                checked: Some(filter.library_ids.contains(id)),
+                checked: Some(library_state(filter, *id)),
                 act: Act::ToggleLibrary(*id),
+                alt_act: Some(Act::ExcludeLibrary(*id)),
             });
             let mode = if filter.all_libraries {
                 "all of them (AND)"
@@ -116,29 +123,57 @@ fn items(page: Page, libraries: &[(i64, String)], filter: &FilterState) -> Vec<I
     }
 }
 
-/// The library filter in words, such as "Game and Instrumental".
+/// The library filter in words, such as "Game and Music, not Instrumental".
 pub fn describe(libraries: &[(i64, String)], filter: &FilterState) -> String {
-    let names: Vec<&str> = libraries
-        .iter()
-        .filter(|(id, _)| filter.library_ids.contains(id))
-        .map(|(_, name)| name.as_str())
-        .collect();
-    if names.is_empty() {
-        return "All".into();
-    }
-    names.join(if filter.all_libraries {
+    let names = |ids: &[i64], separator| {
+        let names = libraries.iter().filter(|(id, _)| ids.contains(id));
+        let names: Vec<&str> = names.map(|(_, name)| name.as_str()).collect();
+        names.join(separator)
+    };
+    let separator = if filter.all_libraries {
         " and "
     } else {
         " or "
-    })
+    };
+    let wanted = names(&filter.library_ids, separator);
+    let excluded = names(&filter.excluded_library_ids, " or ");
+    match (wanted.is_empty(), excluded.is_empty()) {
+        (true, true) => "All".into(),
+        (false, true) => wanted,
+        (true, false) => format!("Not {excluded}"),
+        (false, false) => format!("{wanted}, not {excluded}"),
+    }
+}
+
+pub fn filters_libraries(filter: &FilterState) -> bool {
+    !filter.library_ids.is_empty() || !filter.excluded_library_ids.is_empty()
+}
+
+fn library_state(filter: &FilterState, id: i64) -> Check {
+    if filter.excluded_library_ids.contains(&id) {
+        Check::Crossed
+    } else {
+        filter.library_ids.contains(&id).into()
+    }
 }
 
 fn toggle_library(filter: &mut FilterState, id: i64) {
-    match filter.library_ids.iter().position(|other| *other == id) {
-        Some(ix) => {
-            filter.library_ids.remove(ix);
-        }
-        None => filter.library_ids.push(id),
+    set_library(filter, id, Check::On);
+}
+
+fn exclude_library(filter: &mut FilterState, id: i64) {
+    set_library(filter, id, Check::Crossed);
+}
+
+/// Puts the library in the given state, or in none if it is in that already.
+fn set_library(filter: &mut FilterState, id: i64, state: Check) {
+    let before = library_state(filter, id);
+    filter.library_ids.retain(|other| *other != id);
+    filter.excluded_library_ids.retain(|other| *other != id);
+    match state {
+        _ if state == before => {}
+        Check::Crossed => filter.excluded_library_ids.push(id),
+        _ => filter.library_ids.push(id),
     }
 }
 
@@ -187,10 +222,17 @@ impl RootView {
         match act {
             Act::Open(page) => self.power = Some(page),
             Act::ToggleLibrary(id) => self.apply_filter(|filter| toggle_library(filter, id), cx),
+            Act::ExcludeLibrary(id) => self.apply_filter(|filter| exclude_library(filter, id), cx),
             Act::ToggleMatch => {
                 self.apply_filter(|filter| filter.all_libraries = !filter.all_libraries, cx)
             }
-            Act::AllLibraries => self.apply_filter(|filter| filter.library_ids.clear(), cx),
+            Act::AllLibraries => self.apply_filter(
+                |filter| {
+                    filter.library_ids.clear();
+                    filter.excluded_library_ids.clear();
+                },
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -236,7 +278,7 @@ pub fn render(
         .min_h(px(0.0))
         .overflow_y_scroll();
     for (ix, item) in items(page, libraries, filter).into_iter().enumerate() {
-        let act = item.act;
+        let (act, alt_act) = (item.act, item.alt_act);
         rows = rows.child(
             div()
                 .id(("power-item", ix))
@@ -247,7 +289,7 @@ pub fn render(
                 .px(px(MARGIN))
                 .gap(px(6.0))
                 .child(key_cap(theme, item.key))
-                .children(item.checked.map(|on| check_box(theme, on.into())))
+                .children(item.checked.map(|check| check_box(theme, check)))
                 .child(
                     div()
                         .flex_1()
@@ -263,7 +305,15 @@ pub fn render(
                         .child(item.value.clone()),
                 )
                 .hover(move |style| style.bg(hover))
-                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| root.power_act(act, cx))),
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| root.power_act(act, cx)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |root, _, _, cx| {
+                        if let Some(act) = alt_act {
+                            root.power_act(act, cx);
+                        }
+                    }),
+                ),
         );
     }
     let hint = match page.parent() {
@@ -347,5 +397,29 @@ mod tests {
         assert_eq!(describe(&libraries(3), &filter), "L1 and L3");
         toggle_library(&mut filter, 3);
         assert_eq!(filter.library_ids, [1]);
+
+        exclude_library(&mut filter, 2);
+        assert_eq!(describe(&libraries(3), &filter), "L1, not L2");
+        toggle_library(&mut filter, 1);
+        exclude_library(&mut filter, 3);
+        assert_eq!(describe(&libraries(3), &filter), "Not L2 or L3");
+    }
+
+    #[test]
+    fn a_library_is_wanted_left_out_or_neither() {
+        let mut filter = FilterState::default();
+        let steps: [(fn(&mut FilterState, i64), Check); 6] = [
+            (toggle_library, Check::On),
+            (exclude_library, Check::Crossed),
+            (toggle_library, Check::On),
+            (toggle_library, Check::Off),
+            (exclude_library, Check::Crossed),
+            (exclude_library, Check::Off),
+        ];
+        for (change, state) in steps {
+            change(&mut filter, 1);
+            assert_eq!(library_state(&filter, 1), state);
+            assert!(filter.library_ids.len() + filter.excluded_library_ids.len() <= 1);
+        }
     }
 }

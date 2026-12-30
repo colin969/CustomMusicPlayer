@@ -15,7 +15,7 @@ use gpui::{
 
 use super::drag::{DraggedPlaylist, DraggedTracks, Ghost};
 use super::keys::{Confirm, Dismiss};
-use super::power::{Page, describe};
+use super::power::{Page, describe, filters_libraries};
 use super::text_input::TextInput;
 use super::{RootView, Source};
 use crate::theme::Theme;
@@ -201,7 +201,7 @@ impl Sidebar {
                     .opacity(0.65)
                     .child(describe(&self.libraries, filter)),
             );
-        let row = if active && !filter.library_ids.is_empty() {
+        let row = if active && filters_libraries(filter) {
             row.bg(rgb(theme.selection.value()))
         } else {
             let hover = rgb(theme.hover.value());

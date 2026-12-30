@@ -30,6 +30,7 @@ pub struct FilterState {
     pub album_id: Option<i64>,
     pub library_ids: Vec<i64>,    // empty = no restriction
     pub all_libraries: bool,      // false: in any of them, true: in all
+    pub excluded_library_ids: Vec<i64>, // tracks in any of these are left out
     pub search: String,           // FTS5; input is sanitized inside tracks()
 }   // derives Debug, Clone, Default, PartialEq, Serialize, Deserialize
 
