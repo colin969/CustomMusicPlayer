@@ -315,6 +315,8 @@ Known differences from foobar: no spectrum display or output device list, and
 ### ✅ After Phase E (user's notes from using the installed app)
 - **Development data**: debug builds use `custom-music-player-dev` folders. With
   no music folders set, the app hides leftover tracks at startup.
+- **Taskbar icon**: `install.sh` tells KDE to look for new icon folders and also
+  installs PNG sizes.
 
 ### Out of scope for now
 Decided by the user on 2026-12-30:
