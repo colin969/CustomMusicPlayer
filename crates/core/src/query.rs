@@ -1,5 +1,7 @@
 //! Query engine: filters, facets, and track rows.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use rusqlite::Row;
 use rusqlite::types::Value;
@@ -22,7 +24,7 @@ pub struct FilterState {
 
 /// One row returned by [`tracks`]: the track columns plus joined album/artist
 /// display strings and the effective gain.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TrackRow {
     pub id: i64,
     pub path: String,
@@ -137,12 +139,26 @@ fn filter_clauses(
     sql
 }
 
-/// Returns the matching non-missing tracks ordered by album title, disc number,
-/// track number, then track title (all title comparisons case-insensitive).
+/// Returns the matching non-missing tracks ordered by album title, album,
+/// disc number, track number, then track title (titles case-insensitive). The
+/// album id keeps same-titled albums apart.
 pub fn tracks(db: &Db, filter: &FilterState) -> Result<Vec<TrackRow>> {
     let mut params: Vec<Value> = Vec::new();
     let clauses = filter_clauses(filter, true, true, true, true, &mut params);
+    select_tracks(db, &clauses, params)
+}
 
+/// The members of a manual playlist, in playlist order.
+pub(crate) fn playlist_tracks(db: &Db, playlist_id: i64, order: &[i64]) -> Result<Vec<TrackRow>> {
+    let clause = " AND t.id IN (SELECT track_id FROM playlist_tracks WHERE playlist_id = ?)";
+    let mut rows = select_tracks(db, clause, vec![Value::Integer(playlist_id)])?;
+    let position: HashMap<i64, usize> = order.iter().copied().zip(0..).collect();
+    rows.sort_by_key(|row| position.get(&row.id).copied());
+    Ok(rows)
+}
+
+/// `clauses` are ANDed to the query; see `filter_clauses` for the aliases.
+fn select_tracks(db: &Db, clauses: &str, params: Vec<Value>) -> Result<Vec<TrackRow>> {
     let sql = format!(
         "SELECT t.id, t.path, t.dir, t.filename, t.album_id, t.title, t.track_number, \
          t.total_tracks, t.disc_number, t.total_discs, t.year, t.genre, t.composer, \
@@ -165,7 +181,7 @@ pub fn tracks(db: &Db, filter: &FilterState) -> Result<Vec<TrackRow>> {
          JOIN albums a ON a.id = t.album_id \
          WHERE t.missing = 0{clauses} \
          GROUP BY t.id \
-         ORDER BY a.title COLLATE NOCASE, t.disc_number, t.track_number, \
+         ORDER BY a.title COLLATE NOCASE, a.id, t.disc_number, t.track_number, \
                   t.title COLLATE NOCASE"
     );
 

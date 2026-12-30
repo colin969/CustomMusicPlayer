@@ -2,4 +2,6 @@
 //! wires the GPUI application together; this library target exposes testable
 //! pieces such as the theme layer.
 
+pub mod assets;
 pub mod theme;
+pub mod ui;

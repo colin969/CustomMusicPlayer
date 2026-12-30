@@ -212,6 +212,46 @@ pub fn remove_track(db: &Db, playlist_id: i64, track_id: i64) -> anyhow::Result<
     Ok(())
 }
 
+/// Replaces the order of a manual playlist. Members not in `track_ids` keep
+/// their relative order at the end.
+pub fn set_order(db: &Db, playlist_id: i64, track_ids: &[i64]) -> anyhow::Result<()> {
+    let mut order = track_ids.to_vec();
+    order.extend(
+        resolve(db, playlist_id)?
+            .into_iter()
+            .filter(|id| !track_ids.contains(id)),
+    );
+    let conn = db.lock();
+    let tx = conn.unchecked_transaction()?;
+    for (position, track_id) in order.iter().enumerate() {
+        tx.execute(
+            "UPDATE playlist_tracks SET position = ?3 WHERE playlist_id = ?1 AND track_id = ?2",
+            params![playlist_id, track_id, position as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The playlist's tracks, ready to display. Missing files are left out.
+pub fn tracks_of(db: &Db, playlist: &Playlist) -> anyhow::Result<Vec<query::TrackRow>> {
+    match playlist.kind {
+        PlaylistKind::Manual => {
+            query::playlist_tracks(db, playlist.id, &resolve(db, playlist.id)?).map_err(Into::into)
+        }
+        PlaylistKind::Dynamic => Ok(query::tracks(db, &saved_filter(playlist)?)?),
+    }
+}
+
+fn saved_filter(playlist: &Playlist) -> anyhow::Result<query::FilterState> {
+    let json = playlist
+        .filter_json
+        .as_ref()
+        .with_context(|| format!("dynamic playlist {} has no filter", playlist.id))?;
+    serde_json::from_str(json)
+        .with_context(|| format!("failed to parse filter of playlist {}", playlist.id))
+}
+
 /// Resolves a playlist to an ordered list of track ids.
 ///
 /// Manual playlists return their stored position order. Dynamic playlists run
@@ -239,11 +279,7 @@ pub fn resolve(db: &Db, playlist_id: i64) -> anyhow::Result<Vec<i64>> {
             Ok(ids)
         }
         PlaylistKind::Dynamic => {
-            let filter_json = playlist
-                .filter_json
-                .ok_or_else(|| anyhow::anyhow!("dynamic playlist {playlist_id} has no filter"))?;
-            let filter: query::FilterState = serde_json::from_str(&filter_json)
-                .with_context(|| format!("failed to parse filter of playlist {playlist_id}"))?;
+            let filter = saved_filter(&playlist)?;
             let rows = query::tracks(db, &filter)?;
             Ok(rows.into_iter().map(|row| row.id).collect())
         }

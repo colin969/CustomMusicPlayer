@@ -1,9 +1,10 @@
 //! Audio playback engine backed by rodio.
 
+use std::collections::VecDeque;
 use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -11,6 +12,10 @@ use rodio::Source;
 
 use crate::config::PlaybackConfig;
 use crate::gain;
+use crate::readahead::{self, Handle, ReadAhead};
+
+/// Frames per device buffer, about 85 ms at 48 kHz.
+const DEVICE_FRAMES: u32 = 4096;
 
 /// High-level transport state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,9 +25,29 @@ pub enum PlaybackState {
     Paused,
 }
 
+/// Written by the audio thread, which must not block or print, and read by
+/// [`Engine::check`].
+#[derive(Default)]
+struct Health {
+    /// The device ran out of audio: the callback came too late.
+    underruns: AtomicU32,
+    /// Silence was played because the decoder fell behind.
+    starved: Arc<AtomicU32>,
+    /// The device is gone and the stream will not come back.
+    lost: AtomicBool,
+}
+
 pub struct Engine {
-    player: rodio::Player,
-    _sink: rodio::stream::MixerDeviceSink,
+    /// Replaced on every hard cut: dropping a player silences it at once,
+    /// while rodio's own `clear` blocks until the audio thread catches up.
+    player: Mutex<rodio::Player>,
+    /// Controls for the queued tracks, first one audible. May lag behind the
+    /// player; see `current`.
+    tracks: Mutex<VecDeque<Handle>>,
+    sink: rodio::stream::MixerDeviceSink,
+    health: Arc<Health>,
+    /// Dropouts already logged by `check`.
+    logged: AtomicU32,
     state: Mutex<PlaybackState>,
     master_volume: Mutex<f32>,
     config: Mutex<PlaybackConfig>,
@@ -32,12 +57,17 @@ impl Engine {
     /// Opens the default audio device. Returns an error (with a clear message)
     /// if no audio device is available.
     pub fn new() -> anyhow::Result<Engine> {
-        let sink =
-            open_sink().map_err(|e| anyhow::anyhow!("failed to open default audio device: {e}"))?;
+        let health = Arc::new(Health::default());
+        let mut sink = open_sink(&health)
+            .map_err(|e| anyhow::anyhow!("failed to open default audio device: {e}"))?;
+        sink.log_on_drop(false);
         let player = rodio::Player::connect_new(sink.mixer());
         Ok(Engine {
-            player,
-            _sink: sink,
+            player: Mutex::new(player),
+            tracks: Mutex::default(),
+            sink,
+            health,
+            logged: AtomicU32::new(0),
             state: Mutex::new(PlaybackState::Stopped),
             master_volume: Mutex::new(1.0),
             config: Mutex::new(PlaybackConfig::default()),
@@ -49,31 +79,91 @@ impl Engine {
     /// is queued behind any currently-playing sound; otherwise the player is
     /// stopped first.
     pub fn play_path(&self, path: &Path, gain_db: f64) -> anyhow::Result<()> {
-        let file = File::open(path)
-            .with_context(|| format!("failed to open audio file {}", path.display()))?;
-        let decoder = rodio::Decoder::new(BufReader::new(file))
-            .with_context(|| format!("failed to decode audio file {}", path.display()))?;
-
-        let linear = gain::db_to_linear(gain_db) as f32;
-        let source = decoder.amplify(linear);
-
-        let master = *self.master_volume.lock().unwrap();
-        self.player.set_volume(master);
-
+        let track = self.open_track(path, gain_db)?;
         if !self.config.lock().unwrap().gapless_enabled {
-            self.player.stop();
+            self.silence();
         }
-        self.player.append(source);
-        self.player.play();
-        *self.state.lock().unwrap() = PlaybackState::Playing;
+        self.append(track);
         Ok(())
+    }
+
+    /// Drops everything playing or queued and starts this file immediately.
+    /// If the file cannot be opened, current playback is left alone.
+    pub fn play_now(&self, path: &Path, gain_db: f64) -> anyhow::Result<()> {
+        let track = self.open_track(path, gain_db)?;
+        self.silence();
+        self.append(track);
+        Ok(())
+    }
+
+    /// Number of files playing or waiting to play.
+    pub fn queued(&self) -> usize {
+        self.player.lock().unwrap().len()
+    }
+
+    /// Opens a file and starts decoding it ahead.
+    fn open_track(&self, path: &Path, gain_db: f64) -> anyhow::Result<(ReadAhead, Handle)> {
+        let config = self.sink.config();
+        readahead::spawn(
+            open_source(path, gain_db)?,
+            config.channel_count(),
+            config.sample_rate(),
+            self.health.starved.clone(),
+        )
+        .context("failed to start the decoder")
+    }
+
+    /// Reports trouble on the audio thread: logs new dropouts, and returns an
+    /// error once the device is lost and a new engine is needed.
+    pub fn check(&self) -> anyhow::Result<()> {
+        let underruns = self.health.underruns.load(Ordering::Relaxed);
+        let starved = self.health.starved.load(Ordering::Relaxed);
+        if self.logged.swap(underruns + starved, Ordering::Relaxed) != underruns + starved {
+            eprintln!("audio: dropouts so far: {underruns} late callback, {starved} slow decoding");
+        }
+        anyhow::ensure!(
+            !self.health.lost.load(Ordering::Relaxed),
+            "the audio device was disconnected"
+        );
+        Ok(())
+    }
+
+    /// Dropouts since the device was opened, of either kind.
+    pub fn dropouts(&self) -> u32 {
+        self.health.underruns.load(Ordering::Relaxed) + self.health.starved.load(Ordering::Relaxed)
+    }
+
+    /// Runs `f` on the audible track, if any.
+    fn current<R>(&self, f: impl FnOnce(&Handle) -> R) -> Option<R> {
+        let mut tracks = self.tracks.lock().unwrap();
+        while tracks.len() > self.queued() {
+            tracks.pop_front();
+        }
+        tracks.front().map(f)
+    }
+
+    fn append(&self, (source, handle): (ReadAhead, Handle)) {
+        self.tracks.lock().unwrap().push_back(handle);
+        {
+            let player = self.player.lock().unwrap();
+            player.append(source);
+            player.play();
+        }
+        *self.state.lock().unwrap() = PlaybackState::Playing;
+    }
+
+    fn silence(&self) {
+        let player = rodio::Player::connect_new(self.sink.mixer());
+        player.set_volume(*self.master_volume.lock().unwrap());
+        *self.player.lock().unwrap() = player;
+        self.tracks.lock().unwrap().clear();
     }
 
     /// Sets the master volume (1.0 = unity). Track gain is applied per source,
     /// so the player volume is the master only.
     pub fn set_master_volume(&self, volume: f32) {
         *self.master_volume.lock().unwrap() = volume;
-        self.player.set_volume(volume);
+        self.player.lock().unwrap().set_volume(volume);
     }
 
     /// Replaces the playback configuration (gapless / crossfade).
@@ -93,7 +183,7 @@ impl Engine {
     pub fn pause(&self) {
         let mut state = self.state.lock().unwrap();
         if *state == PlaybackState::Playing {
-            self.player.pause();
+            self.player.lock().unwrap().pause();
             *state = PlaybackState::Paused;
         }
     }
@@ -101,39 +191,30 @@ impl Engine {
     pub fn resume(&self) {
         let mut state = self.state.lock().unwrap();
         if *state == PlaybackState::Paused {
-            self.player.play();
+            self.player.lock().unwrap().play();
             *state = PlaybackState::Playing;
         }
     }
 
     pub fn stop(&self) {
         let mut state = self.state.lock().unwrap();
-        self.player.stop();
-        self.player.clear();
+        self.silence();
         *state = PlaybackState::Stopped;
     }
 
-    pub fn seek(&self, position: Duration) -> anyhow::Result<()> {
-        if self.player.empty() {
-            return Ok(());
-        }
-        self.player
-            .try_seek(position)
-            .map_err(|e| anyhow::anyhow!("failed to seek: {e}"))
+    /// Moves within the audible track. Does not wait for the disk.
+    pub fn seek(&self, position: Duration) {
+        self.current(|track| track.seek(position));
     }
 
-    /// Elapsed position within the current sound (0 when nothing is playing).
+    /// Position within the audible track (0 when nothing is playing).
     pub fn elapsed(&self) -> Duration {
-        if *self.state.lock().unwrap() == PlaybackState::Stopped || self.player.empty() {
-            Duration::ZERO
-        } else {
-            self.player.get_pos()
-        }
+        self.current(Handle::position).unwrap_or_default()
     }
 
     /// True once the queue has fully drained (track finished).
     pub fn is_finished(&self) -> bool {
-        self.player.empty()
+        self.player.lock().unwrap().empty()
     }
 
     pub fn state(&self) -> PlaybackState {
@@ -141,29 +222,41 @@ impl Engine {
     }
 }
 
-/// Opens the default output device with a generous (~250 ms or larger) buffer
-/// so decoding/scheduling hiccups don't produce audible underruns. Falls back
-/// to rodio's built-in device selection if that configuration isn't supported.
-fn open_sink() -> Result<rodio::stream::MixerDeviceSink, rodio::stream::DeviceSinkError> {
-    use rodio::cpal::traits::{DeviceTrait, HostTrait};
-    use rodio::stream::{DeviceSinkBuilder, DeviceSinkError};
+/// Opens a file for playback with its track gain applied. Going through
+/// `File` tells the decoder the stream length, which seeking needs.
+fn open_source(path: &Path, gain_db: f64) -> anyhow::Result<impl Source + Send + 'static> {
+    let file = File::open(path)
+        .with_context(|| format!("failed to open audio file {}", path.display()))?;
+    let decoder = rodio::Decoder::try_from(file)
+        .with_context(|| format!("failed to decode audio file {}", path.display()))?;
+    Ok(decoder.amplify(gain::db_to_linear(gain_db) as f32))
+}
 
-    let large_buffer = (|| -> Result<rodio::stream::MixerDeviceSink, DeviceSinkError> {
-        let device = rodio::cpal::default_host()
-            .default_output_device()
-            .ok_or(DeviceSinkError::NoDevice)?;
-        let sample_rate = device
-            .default_output_config()
-            .map_err(DeviceSinkError::DefaultSinkConfigError)?
-            .sample_rate();
-        // Aim for ~250 ms of audio, rounded up to a power of two.
-        let frames = (sample_rate / 4).next_power_of_two();
-        DeviceSinkBuilder::from_device(device)?
-            .with_buffer_size(rodio::cpal::BufferSize::Fixed(frames))
-            .open_stream()
-    })();
+/// Opens the default output device, falling back to whatever configuration it
+/// supports. cpal keeps two buffers of the requested size queued. Decoding
+/// happens elsewhere, so they only have to cover scheduling delays, and small
+/// ones keep pause, seek and volume responsive.
+fn open_sink(
+    health: &Arc<Health>,
+) -> Result<rodio::stream::MixerDeviceSink, rodio::stream::DeviceSinkError> {
+    use rodio::cpal::{BufferSize, Error, ErrorKind};
+    use rodio::stream::DeviceSinkBuilder;
 
-    large_buffer.or_else(|_| DeviceSinkBuilder::open_default_sink())
+    let health = health.clone();
+    let on_error = move |err: Error| match err.kind() {
+        ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => {
+            health.lost.store(true, Ordering::Relaxed)
+        }
+        // cpal restarts the stream after these by itself.
+        ErrorKind::Xrun => {
+            health.underruns.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    };
+    let builder = DeviceSinkBuilder::from_default_device()?.with_error_callback(on_error);
+    builder
+        .with_buffer_size(BufferSize::Fixed(DEVICE_FRAMES))
+        .open_sink_or_fallback()
 }
 
 /// Generates an in-memory mono 16-bit PCM WAV file: a sine tone of `seconds`
@@ -240,5 +333,45 @@ mod tests {
         };
         engine.set_playback_config(updated.clone());
         assert_eq!(engine.playback_config(), updated);
+    }
+
+    /// Silent (volume 0), but needs a real device:
+    /// `cargo test -p core real_device -- --ignored`
+    #[test]
+    #[ignore = "needs an audio device"]
+    fn real_device_plays_seeks_skips_and_queues() {
+        let dir = crate::db::TempDb::new().unwrap();
+        let file = dir.dir().join("tone.wav");
+        std::fs::write(&file, sine_wave_wav(44_100, 440.0, 20.0)).unwrap();
+        let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
+
+        let engine = Engine::new().unwrap();
+        engine.set_master_volume(0.0);
+        engine.play_now(&file, 0.0).unwrap();
+        wait(900);
+        assert!(engine.elapsed() > Duration::from_millis(100));
+        engine.seek(Duration::from_secs(10));
+        wait(600);
+        assert!(engine.elapsed() >= Duration::from_secs(10));
+        engine.seek(Duration::from_secs(2));
+        wait(600);
+        let back = engine.elapsed();
+        assert!(back >= Duration::from_secs(2) && back < Duration::from_secs(5));
+
+        engine.play_path(&file, 0.0).unwrap();
+        assert_eq!(engine.queued(), 2);
+        let cut = std::time::Instant::now();
+        engine.play_now(&file, 0.0).unwrap();
+        assert!(
+            cut.elapsed() < Duration::from_millis(100),
+            "skipping must not block"
+        );
+        assert_eq!(engine.queued(), 1);
+        wait(600);
+        assert!(engine.elapsed() < Duration::from_secs(2));
+        engine.check().unwrap();
+        assert_eq!(engine.dropouts(), 0);
+        engine.stop();
+        assert_eq!((engine.queued(), engine.elapsed()), (0, Duration::ZERO));
     }
 }

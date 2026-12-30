@@ -91,6 +91,46 @@ pub fn find_or_create(conn: &Connection, upsert: &AlbumUpsert) -> anyhow::Result
     Ok(album_id)
 }
 
+/// Gives an album a new identity, keeping its id and with it everything that
+/// refers to it: volume offset, libraries and saved filters.
+pub fn rename(
+    conn: &Connection,
+    album_id: i64,
+    key: &str,
+    title: &str,
+    album_artists: &[String],
+) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE albums SET key = ?2, title = ?3 WHERE id = ?1",
+        params![album_id, key, title],
+    )?;
+    tx.execute(
+        "DELETE FROM album_artists WHERE album_id = ?1",
+        params![album_id],
+    )?;
+    for (position, name) in album_artists.iter().enumerate() {
+        let artist_id = artists::find_or_create(&tx, name)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO album_artists (album_id, artist_id, position)
+             VALUES (?1, ?2, ?3)",
+            params![album_id, artist_id, position as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Deletes the album if no track, not even a missing one, belongs to it.
+pub fn delete_if_empty(conn: &Connection, album_id: i64) -> anyhow::Result<()> {
+    conn.execute(
+        "DELETE FROM albums WHERE id = ?1
+         AND NOT EXISTS (SELECT 1 FROM tracks WHERE album_id = ?1)",
+        params![album_id],
+    )?;
+    Ok(())
+}
+
 /// Looks up an album id by its stable `key`.
 pub fn by_key(conn: &Connection, key: &str) -> anyhow::Result<Option<i64>> {
     let mut stmt = conn.prepare("SELECT id FROM albums WHERE key = ?1")?;

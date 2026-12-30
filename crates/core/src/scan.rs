@@ -1,6 +1,6 @@
 //! Library scanning.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -52,6 +52,8 @@ pub struct ScanStats {
     pub updated: usize,
     pub unchanged: usize,
     pub missing: usize,
+    /// Files that could not be read; they are skipped, not fatal.
+    pub failed: usize,
 }
 
 /// Progress events emitted during a scan.
@@ -73,6 +75,10 @@ pub enum ScanEvent {
     },
     Missing {
         path: PathBuf,
+    },
+    Failed {
+        path: PathBuf,
+        error: String,
     },
     Finished {
         stats: ScanStats,
@@ -97,72 +103,69 @@ pub fn scan(
     let total = candidates.len();
     emit(progress, ScanEvent::Started { total });
 
-    let conn = db.lock();
-    let existing = load_existing(&conn)?;
-    let music_id = libraries::find_or_create(&conn, "Music")?;
+    let (existing, music_id) = {
+        let conn = db.lock();
+        (
+            load_existing(&conn)?,
+            libraries::find_or_create(&conn, "Music")?,
+        )
+    };
 
     let mut stats = ScanStats::default();
     let now = now_ms();
 
     for (index, path) in candidates.iter().enumerate() {
-        let scanned = index + 1;
-        let path_str = path.to_string_lossy().into_owned();
-        let fs_meta =
-            fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
-        let mtime = mtime_ms(&fs_meta);
-        let size = fs_meta.len() as i64;
-
-        let existing_row = existing.get(&path_str);
-        let unchanged = matches!(
-            existing_row,
-            Some(row) if !row.missing && row.mtime_ms == mtime && row.size_bytes == size
-        );
-
-        if unchanged {
-            stats.unchanged += 1;
-        } else {
-            let meta = metadata::read(path)?;
-            let album_id = upsert_album(&conn, &meta, music_id)?;
-            let added_at = match existing_row {
-                Some(row) => tracks::find_by_id(&conn, row.id)?
-                    .map(|track| track.added_at)
-                    .unwrap_or(now),
-                None => now,
-            };
-            let upsert = build_track_upsert(path, &meta, album_id, mtime, size, added_at, now);
-            match existing_row {
-                Some(row) => {
-                    tracks::update(&conn, row.id, &upsert)?;
+        let existing_row = existing.get(path.to_string_lossy().as_ref());
+        // File IO happens without the database lock.
+        match read_if_changed(path, existing_row) {
+            Ok(None) => stats.unchanged += 1,
+            Ok(Some(file)) => {
+                store_file(db, path, &file, existing_row, music_id, now)?;
+                if existing_row.is_some() {
                     stats.updated += 1;
                     emit(progress, ScanEvent::Updated { path: path.clone() });
-                }
-                None => {
-                    tracks::insert(&conn, &upsert)?;
+                } else {
                     stats.added += 1;
                     emit(progress, ScanEvent::Added { path: path.clone() });
                 }
+            }
+            Err(err) => {
+                stats.failed += 1;
+                emit(
+                    progress,
+                    ScanEvent::Failed {
+                        path: path.clone(),
+                        error: format!("{err:#}"),
+                    },
+                );
             }
         }
 
         emit(
             progress,
             ScanEvent::Progress {
-                scanned,
+                scanned: index + 1,
                 total,
                 path: path.clone(),
             },
         );
     }
 
+    // Deleted, or in a folder that is no longer part of the library. Hidden
+    // rather than removed, so offsets and playlists survive its return.
+    let found: HashSet<_> = candidates
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .collect();
     let mut missing_paths: Vec<&String> = existing
         .iter()
-        .filter(|(path_str, row)| !row.missing && !Path::new(path_str.as_str()).is_file())
+        .filter(|(path_str, row)| !row.missing && !found.contains(path_str.as_str()))
         .map(|(path_str, _)| path_str)
         .collect();
     missing_paths.sort();
     for path_str in missing_paths {
         let row = &existing[path_str];
-        tracks::mark_missing(&conn, row.id, true)?;
+        tracks::mark_missing(&db.lock(), row.id, true)?;
         stats.missing += 1;
         emit(
             progress,
@@ -172,7 +175,6 @@ pub fn scan(
         );
     }
 
-    drop(conn);
     emit(
         progress,
         ScanEvent::Finished {
@@ -182,11 +184,119 @@ pub fn scan(
     Ok(stats)
 }
 
-fn upsert_album(
-    conn: &Connection,
-    meta: &metadata::TrackMetadata,
+pub(crate) struct ScannedFile {
+    pub meta: metadata::TrackMetadata,
+    mtime: i64,
+    size: i64,
+}
+
+/// Reads the file's tags, or returns `None` when its mtime and size still
+/// match the indexed row.
+fn read_if_changed(
+    path: &Path,
+    existing: Option<&ExistingTrack>,
+) -> anyhow::Result<Option<ScannedFile>> {
+    let fs_meta =
+        fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
+    let mtime = mtime_ms(&fs_meta);
+    let size = fs_meta.len() as i64;
+    if existing.is_some_and(|row| !row.missing && row.mtime_ms == mtime && row.size_bytes == size) {
+        return Ok(None);
+    }
+    let meta = metadata::read(path)?;
+    Ok(Some(ScannedFile { meta, mtime, size }))
+}
+
+/// Reads a file whether or not it changed.
+pub(crate) fn read_file(path: &Path) -> anyhow::Result<ScannedFile> {
+    read_if_changed(path, None)?.context("file was not read")
+}
+
+/// Writes one scanned file, holding the database lock only for that file so
+/// the UI can query between files.
+fn store_file(
+    db: &Db,
+    path: &Path,
+    file: &ScannedFile,
+    existing: Option<&ExistingTrack>,
     music_id: i64,
-) -> anyhow::Result<i64> {
+    now: i64,
+) -> anyhow::Result<()> {
+    let conn = db.lock();
+    match existing {
+        Some(row) => store_changed(&conn, &[(row.id, path, file)], music_id, now),
+        None => {
+            let (title, album_artists) = album_identity(&file.meta);
+            let album_id = create_album(&conn, &file.meta, title, album_artists, None, music_id)?;
+            let upsert =
+                build_track_upsert(path, &file.meta, album_id, file.mtime, file.size, now, now);
+            tracks::insert(&conn, &upsert).map(|_| ())
+        }
+    }
+}
+
+/// Updates known tracks after their files changed. Tracks whose album was
+/// renamed should come in one call: if that is the whole album, it keeps its
+/// identity instead of being replaced by a new one.
+pub(crate) fn store_changed(
+    conn: &Connection,
+    files: &[(i64, &Path, &ScannedFile)],
+    music_id: i64,
+    now: i64,
+) -> anyhow::Result<()> {
+    // (old album, new key) -> tracks
+    let mut moves: BTreeMap<(Option<i64>, String), Vec<usize>> = BTreeMap::new();
+    let mut before = Vec::new();
+    for (ix, (id, _, file)) in files.iter().enumerate() {
+        let track = tracks::find_by_id(conn, *id)?.context("track is not in the library")?;
+        let (title, album_artists) = album_identity(&file.meta);
+        moves
+            .entry((track.album_id, album_key(&title, &album_artists)))
+            .or_default()
+            .push(ix);
+        before.push(track);
+    }
+    for ((old_album, key), members) in &moves {
+        let meta = &files[members[0]].2.meta;
+        let (title, album_artists) = album_identity(meta);
+        let target = albums::by_key(conn, key)?;
+        let track_count = |album: i64| -> anyhow::Result<usize> {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM tracks WHERE album_id = ?1",
+                [album],
+                |row| row.get::<_, i64>(0),
+            )? as usize)
+        };
+        let album_id = match (*old_album, target) {
+            // Same identity; spelling or capitals may still differ.
+            (Some(old), Some(target)) if old == target => {
+                albums::rename(conn, old, key, &title, &album_artists)?;
+                old
+            }
+            (_, Some(target)) => target,
+            (Some(old), None) if track_count(old)? == members.len() => {
+                albums::rename(conn, old, key, &title, &album_artists)?;
+                old
+            }
+            (old, None) => create_album(conn, meta, title, album_artists, old, music_id)?,
+        };
+        for &ix in members {
+            let (id, path, file) = files[ix];
+            let mut upsert =
+                build_track_upsert(path, &file.meta, album_id, file.mtime, file.size, now, now);
+            upsert.added_at = before[ix].added_at;
+            upsert.song_gain_db = before[ix].song_gain_db;
+            tracks::update(conn, id, &upsert)?;
+        }
+        if let Some(old) = old_album {
+            albums::delete_if_empty(conn, *old)?;
+        }
+    }
+    Ok(())
+}
+
+/// Album title and artists, with stand-ins for missing tags.
+fn album_identity(meta: &metadata::TrackMetadata) -> (String, Vec<String>) {
     let title = if meta.album.trim().is_empty() {
         "Unknown Album".to_string()
     } else {
@@ -199,16 +309,36 @@ fn upsert_album(
     } else {
         vec!["Unknown Artist".to_string()]
     };
+    (title, album_artists)
+}
+
+/// Finds or creates an album. A new one split off from `parent` starts with
+/// its volume offset and libraries, others start in Music.
+fn create_album(
+    conn: &Connection,
+    meta: &metadata::TrackMetadata,
+    title: String,
+    album_artists: Vec<String>,
+    parent: Option<i64>,
+    music_id: i64,
+) -> anyhow::Result<i64> {
+    let (album_gain_db, libraries) = match parent {
+        Some(parent) => (
+            albums::by_id(conn, parent)?.and_then(|album| album.album_gain_db),
+            albums::libraries_for(conn, parent)?,
+        ),
+        None => (None, vec![music_id]),
+    };
     let upsert = AlbumUpsert {
         key: album_key(&title, &album_artists),
         title,
         year: meta.year,
         genre: non_empty(&meta.genre),
-        album_gain_db: None,
+        album_gain_db,
         cover_path: None,
         cover_hash: None,
         album_artists,
-        libraries: vec![music_id],
+        libraries,
     };
     albums::find_or_create(conn, &upsert)
 }
@@ -389,7 +519,7 @@ fn emit(progress: Option<&Sender<ScanEvent>>, event: ScanEvent) {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -443,6 +573,65 @@ mod tests {
             album_key("T", &["  Zed ".to_string(), "ALPHA".to_string()]),
             "t\0alpha\0zed"
         );
+    }
+
+    #[test]
+    fn unreadable_file_is_reported_and_does_not_stop_the_scan() -> anyhow::Result<()> {
+        let tmp = TempDb::new()?;
+        let root = tmp.dir().join("music");
+        copy_fixture(TONE, &root.join("a.flac"));
+        fs::write(root.join("b-corrupt.flac"), b"not audio")?;
+        copy_fixture(SECOND, &root.join("c.mp3"));
+
+        let (tx, rx) = mpsc::channel();
+        let stats = scan(&[root], tmp.db(), Some(&tx))?;
+        assert_eq!((stats.added, stats.failed), (2, 1));
+        assert!(rx.try_iter().any(|event| matches!(
+            event,
+            ScanEvent::Failed { path, .. } if path.ends_with("b-corrupt.flac")
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn database_is_usable_while_a_scan_runs() -> anyhow::Result<()> {
+        const FILES: i64 = 300;
+        let tmp = TempDb::new()?;
+        let root = tmp.dir().join("music");
+        for n in 0..FILES {
+            copy_fixture(TONE, &root.join(format!("{n}.flac")));
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let db = tmp.db().clone();
+        let worker = std::thread::spawn(move || scan(&[root], &db, Some(&tx)));
+        rx.iter()
+            .find(|event| matches!(event, ScanEvent::Added { .. }))
+            .expect("a file is added");
+        let seen = track_count(&tmp.db().lock())?;
+        assert!(seen < FILES, "query had to wait for the whole scan");
+        assert_eq!(worker.join().unwrap()?.added as i64, FILES);
+        Ok(())
+    }
+
+    #[test]
+    fn rescanning_a_changed_file_keeps_its_gain_offset() -> anyhow::Result<()> {
+        let tmp = TempDb::new()?;
+        let root = tmp.dir().join("music");
+        let file = root.join("a.flac");
+        copy_fixture(TONE, &file);
+        scan(&[root.clone()], tmp.db(), None)?;
+        tmp.db()
+            .lock()
+            .execute("UPDATE tracks SET song_gain_db = -4.5, mtime_ms = 0", [])?;
+
+        assert_eq!(scan(&[root], tmp.db(), None)?.updated, 1);
+        let gain: Option<f64> =
+            tmp.db()
+                .lock()
+                .query_row("SELECT song_gain_db FROM tracks", [], |row| row.get(0))?;
+        assert_eq!(gain, Some(-4.5));
+        Ok(())
     }
 
     #[test]
@@ -548,6 +737,7 @@ mod tests {
                 updated: 0,
                 unchanged: 2,
                 missing: 0,
+                failed: 0,
             }
         );
 

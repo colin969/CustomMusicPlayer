@@ -1,7 +1,7 @@
 //! Playback queue: an ordered snapshot of track ids with a cursor,
 //! shuffle, and repeat modes. Pure logic — no I/O, no database.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RepeatMode {
     Off,
     All,

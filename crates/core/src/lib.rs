@@ -1,14 +1,18 @@
 //! Backend core for Custom Music Player: database, metadata, scanning,
 //! querying, playback and configuration. No GPUI dependency.
 
+pub mod art;
 pub mod config;
 pub mod db;
+pub mod edit;
 pub mod engine;
 pub mod gain;
 pub mod metadata;
+pub mod player;
 pub mod playlists;
 pub mod query;
 pub mod queue;
+mod readahead;
 pub mod scan;
 
 /// Returns the application's user-facing name.

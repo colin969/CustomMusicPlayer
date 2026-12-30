@@ -5,6 +5,7 @@
   "text": "#e8e8e8",
   "accent": "#4f9cf9",
   "selection": "#2f4f73",
+  "hover": "#2e2e2e",
   "row_height": 22.0,
   "base_font_size": 12.0
 }

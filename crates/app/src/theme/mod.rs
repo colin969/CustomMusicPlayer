@@ -140,6 +140,10 @@ fn default_selection() -> Rgb {
     Rgb::new(0xcce4f7)
 }
 
+fn default_hover() -> Rgb {
+    Rgb::new(0xe4e4e4)
+}
+
 fn default_row_height() -> f32 {
     22.0
 }
@@ -169,6 +173,9 @@ pub struct Theme {
     /// Selected row / item background.
     #[serde(default = "default_selection")]
     pub selection: Rgb,
+    /// Background of the item under the pointer. Distinct from `selection`.
+    #[serde(default = "default_hover")]
+    pub hover: Rgb,
     /// Tracklist row height in px.
     #[serde(default = "default_row_height")]
     pub row_height: f32,
@@ -206,6 +213,9 @@ impl From<serde_json::Error> for ThemeLoadError {
         ThemeLoadError::Parse(err)
     }
 }
+
+/// The active theme, for views in every window.
+impl gpui::Global for Theme {}
 
 impl Theme {
     /// Parse a theme from a JSON string. Any missing field falls back to its
@@ -250,6 +260,7 @@ impl Default for Theme {
             text: default_text(),
             accent: default_accent(),
             selection: default_selection(),
+            hover: default_hover(),
             row_height: default_row_height(),
             base_font_size: default_base_font_size(),
         }
@@ -289,6 +300,7 @@ mod tests {
             "text": "#d0d1d2",
             "accent": "#ff8800",
             "selection": "#445566",
+            "hover": "#556677",
             "row_height": 30.5,
             "base_font_size": 14.0
         }"##;
@@ -300,6 +312,7 @@ mod tests {
             text: Rgb::new(0xd0d1d2),
             accent: Rgb::new(0xff8800),
             selection: Rgb::new(0x445566),
+            hover: Rgb::new(0x556677),
             row_height: 30.5,
             base_font_size: 14.0,
         };
@@ -360,6 +373,11 @@ mod tests {
         let dark = Theme::dark();
         assert_ne!(light.chrome_bg, dark.chrome_bg);
         assert_ne!(light.list_bg, dark.list_bg);
+        for theme in [&light, &dark] {
+            for background in [theme.selection, theme.list_bg, theme.chrome_bg] {
+                assert_ne!(theme.hover, background);
+            }
+        }
         // Dark backgrounds are actually darker than light ones.
         let luminance = |c: Rgb| {
             let v = c.value();

@@ -1,20 +1,31 @@
-# Orchestrator prompts
+# Phase prompts
 
-Copy the block for a phase and paste it to a **fresh, high-cost agent**. That
-agent is the *orchestrator*: it does not implement code itself — it delegates
-each task to cheap subagents and verifies their work.
+Paste the block for a phase into a **fresh Claude Code session** in this repo.
+Phases A–C are done and kept for reference; D and E are the live ones.
 
-High cost: `deepseek-v4-pro@v4`
-Low cost: `deepseek-flash@v4.1`
+## Who does the work
 
-Each prompt is self-contained. It assumes the repo is at
-`/home/deck/hdd/Data/Projects/CustomMusicPlayer`.
+These prompts were first written for a DeepSeek pair (expensive orchestrator,
+cheap implementers). With Claude the default is simpler: **the main session
+implements, tests and looks at the screenshots itself.** The remaining tasks
+share `ui/mod.rs`, `FilterState` and the backend contract, so handing each one
+to a cold agent costs a re-read of the docs plus a review, for little gain.
 
-> Cost note: see the bottom of this file.
+| Work | Who | Model |
+|---|---|---|
+| Phase D/E tasks | main session | Opus (Sonnet is a reasonable cheaper choice for T17, T19, T22) |
+| A task touching no file another task touches | optional subagent, `isolation: "worktree"` | `sonnet` |
+| Wide read-only search | optional `Explore` subagent | `haiku` |
+| Independent review at the end of a phase | `/code-review` | session model |
+
+Use subagents only for the optional rows. Never run two writers over the same
+files. Whoever does the work, the main session runs the task's Verify step
+itself before ticking it off. No separate Visual QA agent is needed: the main
+session can read PNGs.
 
 ---
 
-## Phase A — Foundations (T01–T03)
+## Phase A — Foundations (T01–T03) — done
 
 ```
 You are the orchestrator for Phase A of a Rust + GPUI desktop music player.
@@ -28,8 +39,7 @@ Your job is to get Phase A done: tasks T01, T02, T03 as defined in
 docs/TASKS.md. You do NOT write the code yourself.
 
 Operating rules:
-1. Delegate each task to a subagent with the `task` tool:
-   agent_type = "general-purpose", model = "deepseek/deepseek-flash".
+1. Delegate each task to a subagent (Agent tool, `general-purpose`, `sonnet`).
    Pass each subagent: the exact task ID, its "Verify" step and dependencies
    from docs/TASKS.md, and the repo paths it needs. Instruct it to implement
    ONLY that task, follow the design in docs/PLAN.md, and run its own Verify
@@ -41,14 +51,12 @@ Operating rules:
    Verify step:
    - T01: `cargo build` succeeds in the repo root.
    - T02: `cargo test -p core --lib` (or the crate holding the theme) passes.
-   - T03: build succeeds; then launch the Visual QA agent (see docs/TASKS.md
-     "Visual QA agent") to screenshot the running window and confirm the CJK +
+   - T03: build succeeds; then screenshot the window (see docs/TASKS.md
+     "Visual QA") and confirm the CJK +
      Latin string renders in Noto Sans CJK JP at ~12px with no tofu boxes.
    If verification fails, send the exact error/feedback back to a follow-up
    cheap agent (fresh task or write_agent) until it passes.
-4. The Visual QA agent must be able to VIEW IMAGES. If deepseek/deepseek-flash
-   cannot process images, omit the model parameter for the QA agent and use the
-   harness default (a vision-capable model). It is read-only: it never edits code.
+4. Do the visual check yourself from screenshots (see TOOLS.md).
 5. T01 may need system packages (see docs/gpui/getting-started.md). Install only
    what is missing and required. Use `sudo -A` if sudo asks for a password —
    never ask for a password yourself.
@@ -66,7 +74,7 @@ anything left over (e.g. a font that had to fall back to system), and stop.
 
 ---
 
-## Phase B — Backend core (T04–T10)
+## Phase B — Backend core (T04–T10) — done
 
 ```
 You are the orchestrator for Phase B of a Rust + GPUI desktop music player.
@@ -80,8 +88,7 @@ Your job is tasks T04 through T10 from docs/TASKS.md — the entire headless
 backend. You do NOT write the code yourself.
 
 Operating rules:
-1. Delegate each task to a subagent with the `task` tool:
-   agent_type = "general-purpose", model = "deepseek/deepseek-flash".
+1. Delegate each task to a subagent (Agent tool, `general-purpose`, `sonnet`).
    Pass each subagent: the task ID, its Verify step + dependencies from
    docs/TASKS.md, and the relevant repo paths. Instruct it to implement ONLY
    that task, follow docs/PLAN.md, and run its own Verify step first.
@@ -110,7 +117,7 @@ left over, and stop.
 
 ---
 
-## Phase C — Playback (T11–T13)
+## Phase C — Playback (T11–T13) — done
 
 ```
 You are the orchestrator for Phase C of a Rust + GPUI desktop music player.
@@ -123,8 +130,7 @@ Your job is tasks T11, T12, T13 from docs/TASKS.md. You do NOT write the code
 yourself.
 
 Operating rules:
-1. Delegate each task to a subagent with the `task` tool:
-   agent_type = "general-purpose", model = "deepseek/deepseek-flash".
+1. Delegate each task to a subagent (Agent tool, `general-purpose`, `sonnet`).
    Pass each subagent: task ID, Verify step + dependencies, relevant paths.
    Instruct it to implement ONLY that task, follow docs/PLAN.md, run its own
    Verify step.
@@ -154,48 +160,32 @@ still outstanding, and stop.
 ## Phase D — UI (T14–T22)
 
 ```
-You are the orchestrator for Phase D of a Rust + GPUI desktop music player.
-Repo: /home/deck/hdd/Data/Projects/CustomMusicPlayer (a git repo).
+Continue Phase D of this Rust + GPUI desktop music player.
 
-First read, in full: docs/TASKS.md (Phase D + "Visual QA agent" sections),
-docs/PLAN.md (§8 UI, §9 libraries, §10 config), docs/BACKEND_API.md (the
-backend + theme API contract your subagents will call — have subagents read it
-too), and docs/gpui/api-notes.md.
-Assume Phases A–C are complete and tested.
+First read, in full: TOOLS.md, docs/TASKS.md (Phase D + "Visual QA"),
+docs/PLAN.md (§8 UI, §9 libraries, §10 config), docs/BACKEND_API.md and
+docs/gpui/api-notes.md. Look at docs/reference/*.png. Phases A–C are complete;
+unticked tasks and "Open defects" in docs/TASKS.md are what is left.
 
-Your job is tasks T14 through T22 from docs/TASKS.md — the full UI. You do NOT
-write the code yourself.
+Work through the unticked tasks in dependency order, open defects first.
+Implement them yourself; see "Who does the work" in docs/PROMPTS.md before
+using a subagent.
 
-Operating rules:
-1. Delegate each task to a subagent with the `task` tool:
-   agent_type = "general-purpose", model = "deepseek/deepseek-flash".
-   Keep each subagent prompt LEAN — pass only: the task ID, its Verify step +
-   dependencies, and the exact file paths it may touch. Instruct it to read
-   docs/BACKEND_API.md and the relevant docs/PLAN.md + docs/gpui sections
-   itself; do NOT re-type API signatures into the prompt. Implement ONLY that
-   task, use the theme tokens (never hardcode colors), run its own Verify step.
-2. Ordering: T14 (shell) first. Then roughly in order T15, T16, T17, T18,
-   T19, T20, T21, T22 — T15–T17 and T19/T20/T21 can overlap where independent
-   (check docs/TASKS.md dependencies); T22 near the end. Parallelize where
-   safe; sequence where dependent.
-3. After EACH UI task (T14–T22), verify with BOTH:
-   a) `cargo build` succeeds (and `cargo test -p core` still green).
-   b) Launch the Visual QA agent (docs/TASKS.md "Visual QA agent") to run the
-      app, screenshot it, and report deviations from docs/reference/. The QA
-      agent is READ-ONLY and must be able to view images: if
-      deepseek/deepseek-flash cannot process images, omit the model parameter
-      for it and use the harness default.
-   Route any QA deviations or build failures back to a follow-up cheap agent
-   until resolved.
-4. T20 (tag editor) write-back must be testable: the subagent adds a test that
-   edits a tag on a fixture and re-reads it with lofty to prove the file
-   changed, in addition to a UI pass.
-5. T22 config persistence: unit-test the round-trip yourself before accepting.
-6. Keep your output terse. Check off tasks in docs/TASKS.md; no design-doc
-   edits; no commits.
+For each task:
+1. Use theme tokens, never hardcoded colors.
+2. Add headless tests in crates/app/tests/ui.rs for every interaction the task
+   adds, and take a screenshot in both themes.
+3. Read the screenshots and compare them with docs/reference/. List each
+   deviation; fix it or say why it is deferred.
+4. Run `cargo test --workspace` and `cargo clippy --workspace --all-targets`.
+5. Tick the task in docs/TASKS.md only once its Verify step has passed.
 
-Report at the end: tasks done, build/test status, a merged list of outstanding
-visual deviations, and stop.
+T20 (tag editor) needs a test that edits a tag on a copy of a fixture and
+re-reads it with lofty. T22 needs a config round-trip test. After T18 and at
+the end of the phase, also run scripts/sandbox-shot.sh (the real binary).
+
+You cannot hear audio: list what needs a human listen. Do not commit. Report
+tasks done, test status, remaining visual deviations, and stop.
 ```
 
 ---
@@ -203,61 +193,27 @@ visual deviations, and stop.
 ## Phase E — Integration & QA (T23–T26)
 
 ```
-You are the orchestrator for Phase E of a Rust + GPUI desktop music player.
-Repo: /home/deck/hdd/Data/Projects/CustomMusicPlayer (a git repo).
+Do Phase E of this Rust + GPUI desktop music player.
 
-First read, in full: docs/TASKS.md (Phase E + "Visual QA agent"), docs/PLAN.md
-(§7 external changes, §8 UI), and docs/gpui/api-notes.md. Assume Phases A–D are
-complete.
+First read, in full: TOOLS.md, docs/TASKS.md (Phase E + "Visual QA"),
+docs/PLAN.md (§7 external changes, §8 UI) and docs/gpui/api-notes.md. Phases
+A–D are complete.
 
-Your job is tasks T23, T24, T25, T26 from docs/TASKS.md. You do NOT write the
-code yourself.
+Implement T23, T24, T25, T26 yourself; see "Who does the work" in
+docs/PROMPTS.md before using a subagent. T23 and T24 are independent; then T25;
+then T26.
 
-Operating rules:
-1. Delegate each task to a subagent with the `task` tool:
-   agent_type = "general-purpose", model = "deepseek/deepseek-flash".
-   Pass each subagent: task ID, Verify step + dependencies, relevant paths.
-   Instruct it to implement ONLY that task, follow docs/PLAN.md, run its own
-   Verify step.
-2. Ordering: T23 (rescan/reconcile) and T24 (search) can run in parallel.
-   Then T25 (full visual QA pass) after both. Then T26 (polish).
-3. Verification:
-   - T23: `cargo test -p core` — changed/moved/retagged files against a temp
-     tree behave per docs/PLAN.md §7 (incl. album-key metadata migration).
-   - T24: FTS tests (title/artist/album/composer matches) + `cargo build`.
-   - T25: launch the Visual QA agent (read-only, vision-capable — omit model
-     if flash lacks vision) against the complete build for BOTH light and dark
-     themes; require a report with no critical deviations.
-   - T26: manual pass — key bindings, keyboard nav, dark theme, empty library
-     startup, first-run without a config file.
-   Send exact failures back to a follow-up cheap agent until resolved.
-4. Keep your output terse. Check off tasks in docs/TASKS.md; no design-doc
-   edits; no commits unless the repo maintainer asks.
+Verification:
+- T23: core tests for changed/moved/retagged files against a temp tree, per
+  docs/PLAN.md §7 (including album-key metadata migration), plus a UI test that
+  rescan updates the table in place.
+- T24: FTS tests (title/artist/album/composer) plus a UI test of live filtering.
+- T25: headless screenshots of every view in both themes compared with
+  docs/reference/, plus scripts/sandbox-shot.sh; no critical deviations.
+- T26: UI tests for key bindings and keyboard navigation, an empty library, and
+  first run without a config file.
 
-Report at the end: tasks done, test/build/QA results, any non-critical
-deviations intentionally deferred, and stop.
+Run `cargo test --workspace` and clippy after each task. Finish with
+/code-review on the phase's diff. Tick tasks in docs/TASKS.md as they pass. Do
+not commit. Report results and deferred deviations, and stop.
 ```
-
----
-
-## Is this actually cheaper?
-
-Usually yes, but it is *not guaranteed* — and it's cheaper only if you keep the
-orchestrator's own work tiny. The economics:
-
-- The bulk of tokens is implementation. Those tokens move to a cheap model
-  (`deepseek/deepseek-flash`), while the expensive model only reads specs,
-  issues task calls, and runs verification — a small fraction of the total.
-- Per-token price dominates, so shifting most tokens to the cheap model
-  generally nets a lower total.
-- The costs that erode the savings: (1) each cheap subagent re-reads spec/docs,
-  duplicating context N times; (2) cheap-model mistakes trigger retries, which
-  re-spend those tokens; (3) the orchestrator's own verification tokens.
-- Parallelism does **not** reduce token cost (same work total); it only reduces
-  wall-clock time.
-
-So the design in this file is what makes it cheap-and-reliable: small isolated
-tasks, explicit "Verify" steps the orchestrator actually runs, and the
-orchestrator only coordinating. If the cheap model is too weak for a task, the
-retry loop costs more than the savings — at that point, have the orchestrator do
-that one task itself and note it in the report.

@@ -1,0 +1,1096 @@
+//! UI shell and storage helpers.
+//!
+//! [`RootView`] owns the application state shared by the whole window: the
+//! library database, the active theme and the sidebar/search filter. Sibling
+//! modules (`menubar`, `transport`, `sidebar`, `track_area`, `status_bar`) render the
+//! components of the shell from the theme's tokens.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use core::config::{Config, SavedState};
+use core::db::Db;
+use core::db::dao::libraries;
+use core::engine::PlaybackState;
+use core::player::{OpenOutput, Player};
+use core::playlists::{self, Playlist, PlaylistKind};
+use core::query::{self, FilterState, TrackRow};
+use core::queue::RepeatMode;
+use core::scan::ScanEvent;
+use gpui::{
+    AppContext, BorrowAppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PathPromptOptions, Pixels, Point, Render, SharedString, Styled, Subscription, Window, div, px,
+    rgb,
+};
+
+use art::ArtCache;
+use popup::{Choice, Entry, Popup};
+use slider::{SliderBounds, SliderKind};
+use text_input::TextInput;
+use track_area::{ArtSource, RowContext};
+use transport::Transport;
+
+use crate::theme::Theme;
+
+mod art;
+pub mod keys;
+pub mod menu;
+mod menubar;
+mod popup;
+pub mod settings;
+mod sidebar;
+mod slider;
+mod status_bar;
+pub mod tag_editor;
+pub mod text_input;
+mod track_area;
+mod transport;
+mod widgets;
+
+pub use menubar::MENU_BAR_HEIGHT;
+pub use sidebar::SIDEBAR_WIDTH;
+pub use status_bar::STATUS_BAR_HEIGHT;
+pub use transport::TRANSPORT_HEIGHT;
+
+/// Default UI font family (bundled Noto Sans CJK JP OTFs).
+pub const FONT_FAMILY: &str = "Noto Sans CJK JP";
+
+const APP_DIR_NAME: &str = "custom-music-player";
+
+/// `$XDG_CONFIG_HOME/custom-music-player` (default `~/.config/...`).
+pub fn config_dir() -> PathBuf {
+    xdg_dir("XDG_CONFIG_HOME", ".config").join(APP_DIR_NAME)
+}
+
+/// `$XDG_DATA_HOME/custom-music-player` (default `~/.local/share/...`).
+pub fn data_dir() -> PathBuf {
+    xdg_dir("XDG_DATA_HOME", ".local/share").join(APP_DIR_NAME)
+}
+
+/// `$XDG_CACHE_HOME/custom-music-player` (default `~/.cache/...`).
+pub fn cache_dir() -> PathBuf {
+    xdg_dir("XDG_CACHE_HOME", ".cache").join(APP_DIR_NAME)
+}
+
+fn xdg_dir(var: &str, home_fallback: &str) -> PathBuf {
+    if let Some(value) = std::env::var_os(var).filter(|value| !value.is_empty()) {
+        return PathBuf::from(value);
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(home_fallback)
+}
+
+/// Opens (creating directories as needed) the library database at
+/// `$XDG_DATA_HOME/custom-music-player/library.db`.
+pub fn open_default_db() -> Result<Db, String> {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("failed to create data dir {}: {err}", dir.display()))?;
+    let path = dir.join("library.db");
+    Db::open(&path).map_err(|err| format!("failed to open {}: {err}", path.display()))
+}
+
+/// Loads a theme by name: a file in the `themes` config folder if there is
+/// one, else the bundled theme (light unless it is called `dark`).
+pub fn load_theme(name: &str) -> Theme {
+    let file = config_dir().join("themes").join(format!("{name}.json"));
+    match (Theme::from_json_file(&file), name) {
+        (Ok(theme), _) => theme,
+        (Err(_), "dark") => Theme::dark(),
+        (Err(_), _) => Theme::light(),
+    }
+}
+
+/// Where settings, state and small cover copies are saved.
+pub struct Files {
+    pub config: PathBuf,
+    pub state: PathBuf,
+    pub covers: PathBuf,
+}
+
+impl Files {
+    pub fn default_location() -> Self {
+        Self {
+            config: config_dir().join("config.toml"),
+            state: data_dir().join("state.json"),
+            covers: cache_dir().join("covers"),
+        }
+    }
+}
+
+/// How often the player is polled and changed state is saved.
+const TICK: Duration = Duration::from_millis(250);
+
+/// What the view needs from outside; tests pass fakes.
+pub struct Services {
+    pub config: Config,
+    pub state: SavedState,
+    /// `None` saves nothing.
+    pub files: Option<Files>,
+    /// A problem from startup to show in the status bar.
+    pub notice: Option<String>,
+    /// Opens the audio device, on first play.
+    pub open_output: OpenOutput,
+}
+
+/// The root window view: holds the database, theme and active filter.
+pub struct RootView {
+    db: Db,
+    theme: Theme,
+    filter: FilterState,
+    tracks: Rc<Vec<TrackRow>>,
+    total: Duration,
+    /// Selected tracks.
+    selected: Rc<HashSet<i64>>,
+    /// The track clicked last: Shift extends the selection from here.
+    anchor: Option<i64>,
+    playlists: Vec<Playlist>,
+    /// Playlist shown in the table instead of the filtered library.
+    open_playlist: Option<i64>,
+    /// Playlist being renamed in the sidebar.
+    renaming: Option<Renaming>,
+    popup: Option<Popup>,
+    config: Config,
+    files: Option<Files>,
+    /// State last written to disk.
+    saved: SavedState,
+    sidebar_hidden: bool,
+    scanning: Option<mpsc::Receiver<ScanEvent>>,
+    /// Scan again when the running scan ends, because the folders changed.
+    scan_again: bool,
+    player: Player,
+    art: Entity<ArtCache>,
+    focus: FocusHandle,
+    seek_bounds: SliderBounds,
+    volume_bounds: SliderBounds,
+    /// Slider being dragged and its current value.
+    drag: Option<(SliderKind, f32)>,
+    track_table: track_area::TrackTable,
+    sidebar: sidebar::Sidebar,
+    status: SharedString,
+    open_menu: Option<usize>,
+}
+
+struct Renaming {
+    playlist: i64,
+    input: Entity<TextInput>,
+    _leave: Subscription,
+}
+
+impl RootView {
+    /// Builds the view and scans the library roots in the background.
+    pub fn new(
+        db: Db,
+        theme: Theme,
+        services: Services,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let Services {
+            config,
+            state,
+            files,
+            notice,
+            open_output,
+        } = services;
+        cx.set_global(theme.clone());
+        let art = cx.new(|cx| ArtCache::new(files.as_ref().map(|files| files.covers.clone()), cx));
+        cx.observe(&art, |_, _, cx| cx.notify()).detach();
+        // Actions only reach this view while something in it has focus.
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos() as u64);
+        let mut player = Player::new(open_output, seed);
+        player.set_volume(state.volume);
+        player.set_repeat(state.repeat);
+        player.set_shuffle(state.shuffle);
+        player.set_gapless(config.playback.gapless_enabled);
+        let filter = if config.restore_filter {
+            state.filter.clone()
+        } else {
+            FilterState::default()
+        };
+        let mut view = Self {
+            db,
+            theme,
+            filter,
+            tracks: Rc::new(Vec::new()),
+            total: Duration::ZERO,
+            selected: Rc::default(),
+            anchor: None,
+            playlists: Vec::new(),
+            open_playlist: None,
+            renaming: None,
+            popup: None,
+            config,
+            files,
+            saved: state,
+            sidebar_hidden: false,
+            scanning: None,
+            scan_again: false,
+            player,
+            art,
+            focus,
+            seek_bounds: SliderBounds::default(),
+            volume_bounds: SliderBounds::default(),
+            drag: None,
+            track_table: track_area::TrackTable::new(),
+            sidebar: sidebar::Sidebar::new(),
+            status: "Ready".into(),
+            open_menu: None,
+        };
+        view.refresh_library();
+        view.start_ticking(cx);
+        if !view.config.library_roots.is_empty() {
+            view.scan(cx);
+        }
+        if let Some(notice) = notice {
+            view.status = notice.into();
+        }
+        view
+    }
+
+    /// Scans the music folders in the background.
+    fn scan(&mut self, cx: &mut Context<Self>) {
+        if self.scanning.is_some() {
+            self.scan_again = true;
+            return;
+        }
+        let (progress, events) = mpsc::channel();
+        self.scanning = Some(events);
+        self.status = "Scanning…".into();
+        cx.notify();
+        let roots = self.config.library_roots.clone();
+        let db = self.db.clone();
+        let scan = cx
+            .background_executor()
+            .spawn(async move { core::scan::scan(&roots, &db, Some(&progress)) });
+        cx.spawn(async move |this, cx| {
+            let result = scan.await;
+            this.update(cx, |view, cx| {
+                view.scanning = None;
+                match result {
+                    Ok(stats) => {
+                        if stats.added + stats.updated + stats.missing > 0 {
+                            view.library_changed(cx);
+                        }
+                        let mut status = format!(
+                            "Scan complete: {} added, {} updated, {} unchanged, {} missing",
+                            stats.added, stats.updated, stats.unchanged, stats.missing
+                        );
+                        if stats.failed > 0 {
+                            status.push_str(&format!(", {} unreadable", stats.failed));
+                        }
+                        view.status = status.into();
+                    }
+                    Err(err) => view.status = format!("Scan failed: {err}").into(),
+                }
+                if std::mem::take(&mut view.scan_again) {
+                    view.scan(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Call after tracks, albums or libraries changed.
+    pub fn library_changed(&mut self, cx: &mut Context<Self>) {
+        self.art.update(cx, |art, cx| art.clear(cx));
+        self.refresh_library();
+        cx.notify();
+    }
+
+    fn refresh_library(&mut self) {
+        self.refresh_all();
+        // The artist or album may be gone, e.g. renamed in the tag editor.
+        if self.open_playlist.is_none()
+            && self.tracks.is_empty()
+            && (self.filter.artist_id.is_some() || self.filter.album_id.is_some())
+        {
+            self.filter.artist_id = None;
+            self.filter.album_id = None;
+            self.refresh_all();
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Changes and saves the settings.
+    pub fn update_config(&mut self, change: impl FnOnce(&mut Config), cx: &mut Context<Self>) {
+        change(&mut self.config);
+        self.player
+            .set_gapless(self.config.playback.gapless_enabled);
+        if let Some(files) = &self.files
+            && let Err(err) = self.config.save(&files.config)
+        {
+            self.status = format!("{err:#}").into();
+        }
+        cx.notify();
+    }
+
+    pub fn set_theme(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.theme = load_theme(name);
+        cx.set_global(self.theme.clone());
+        self.update_config(|config| config.theme = name.into(), cx);
+        cx.refresh_windows();
+    }
+
+    /// Asks for music folders to add.
+    pub fn pick_folder(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add music folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
+            this.update(cx, |view, cx| match picked {
+                Ok(Ok(Some(folders))) => view.add_folders(folders, cx),
+                Ok(Err(err)) => {
+                    view.status = format!("Could not open a folder dialog: {err}").into();
+                    cx.notify();
+                }
+                _ => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn add_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.update_config(
+            |config| {
+                for folder in folders {
+                    let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
+                    if !config.library_roots.contains(&folder) {
+                        config.library_roots.push(folder);
+                    }
+                }
+            },
+            cx,
+        );
+        self.scan(cx);
+    }
+
+    pub fn remove_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        self.update_config(
+            |config| config.library_roots.retain(|root| root != folder),
+            cx,
+        );
+        // Hides the folder's tracks.
+        self.scan(cx);
+    }
+
+    /// Stops filtering by a library that was deleted.
+    pub fn forget_library(&mut self, id: i64) {
+        self.filter.library_ids.retain(|library| *library != id);
+    }
+
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    pub fn filter(&self) -> &FilterState {
+        &self.filter
+    }
+
+    pub fn tracks(&self) -> &[TrackRow] {
+        &self.tracks
+    }
+
+    pub fn player(&self) -> &Player {
+        &self.player
+    }
+
+    /// The track clicked last.
+    pub fn selected(&self) -> Option<i64> {
+        self.anchor
+    }
+
+    /// Selected tracks in the order shown.
+    pub fn selection(&self) -> Vec<TrackRow> {
+        self.tracks
+            .iter()
+            .filter(|track| self.selected.contains(&track.id))
+            .cloned()
+            .collect()
+    }
+
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    pub fn playlists(&self) -> &[Playlist] {
+        &self.playlists
+    }
+
+    /// Regular upkeep: the player, scan progress and saving the state.
+    fn start_ticking(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                if this.update(cx, |view, cx| view.tick(cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.player.state() == PlaybackState::Playing {
+            self.control(|player| player.tick(), cx);
+        }
+        let progress = self.scanning.as_ref().and_then(|events| {
+            events.try_iter().fold(None, |latest, event| match event {
+                ScanEvent::Progress { scanned, total, .. } => Some((scanned, total)),
+                _ => latest,
+            })
+        });
+        if let Some((scanned, total)) = progress {
+            self.status = format!("Scanning… {scanned} of {total}").into();
+            cx.notify();
+        }
+        let state = SavedState {
+            volume: self.player.volume(),
+            shuffle: self.player.shuffle(),
+            repeat: self.player.repeat(),
+            filter: self.filter.clone(),
+        };
+        if self.drag.is_none() && state != self.saved {
+            self.saved = state.clone();
+            if let Some(files) = &self.files {
+                let path = files.state.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(err) = state.save(&path) {
+                            eprintln!("{err:#}");
+                        }
+                    })
+                    .detach();
+            }
+        }
+    }
+
+    /// Runs a player command, then shows its error, if any, and redraws.
+    fn control(&mut self, command: impl FnOnce(&mut Player), cx: &mut Context<Self>) {
+        command(&mut self.player);
+        if let Some(error) = self.player.take_error() {
+            self.status = format!("Playback: {error}").into();
+        }
+        cx.notify();
+    }
+
+    fn click_track(&mut self, id: i64, modifiers: Modifiers, play: bool, cx: &mut Context<Self>) {
+        let position = |id| self.tracks.iter().position(|track| track.id == id);
+        let range = match (self.anchor.and_then(position), position(id)) {
+            (Some(from), Some(to)) if modifiers.shift => Some(from.min(to)..=from.max(to)),
+            _ => None,
+        };
+        if let Some(range) = range {
+            self.selected = Rc::new(self.tracks[range].iter().map(|track| track.id).collect());
+        } else {
+            if modifiers.control {
+                let selected = Rc::make_mut(&mut self.selected);
+                if !selected.remove(&id) {
+                    selected.insert(id);
+                }
+            } else {
+                self.selected = Rc::new(HashSet::from([id]));
+            }
+            self.anchor = Some(id);
+        }
+        self.control(
+            |player| {
+                if play {
+                    player.play_track(id)
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Selects the album whose heading is above track number `first`.
+    fn click_group(&mut self, first: usize, cx: &mut Context<Self>) {
+        let Some(album) = self.tracks.get(first).map(|track| track.album_id) else {
+            return;
+        };
+        let group = self.tracks[first..]
+            .iter()
+            .take_while(|track| track.album_id == album);
+        self.selected = Rc::new(group.map(|track| track.id).collect());
+        self.anchor = Some(self.tracks[first].id);
+        cx.notify();
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected = Rc::new(self.tracks.iter().map(|track| track.id).collect());
+        cx.notify();
+    }
+
+    fn edit_tags(&mut self, cx: &mut Context<Self>) {
+        let tracks = self.selection();
+        if tracks.is_empty() {
+            self.status = "Select the tracks to edit first".into();
+            cx.notify();
+            return;
+        }
+        let root = cx.weak_entity();
+        let db = self.db.clone();
+        cx.defer(move |cx| tag_editor::open(root, db, &tracks, cx));
+    }
+
+    fn show_popup(&mut self, at: Point<Pixels>, entries: Vec<Entry>, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.popup = Some(Popup { at, entries });
+        cx.notify();
+    }
+
+    /// Context menu of the track table. Right-clicking outside the selection
+    /// selects that track first.
+    fn track_menu(&mut self, id: i64, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.selected.contains(&id) {
+            self.selected = Rc::new(HashSet::from([id]));
+            self.anchor = Some(id);
+        }
+        let mut entries = vec![
+            Entry::new("Play", Choice::PlayTrack(id)),
+            Entry::new("Edit Tags…", Choice::EditTags),
+            Entry::Separator,
+        ];
+        let open = self.manual_playlist();
+        if let Some(playlist) = open {
+            entries.extend([
+                Entry::new("Move Up", Choice::MoveUp),
+                Entry::new("Move Down", Choice::MoveDown),
+                Entry::new(
+                    format!("Remove from “{}”", playlist.name),
+                    Choice::RemoveFromPlaylist,
+                ),
+                Entry::Separator,
+            ]);
+        }
+        entries.push(Entry::new("Add to New Playlist", Choice::AddToNewPlaylist));
+        let open = open.map(|playlist| playlist.id);
+        for playlist in &self.playlists {
+            if playlist.kind == PlaylistKind::Manual && Some(playlist.id) != open {
+                entries.push(Entry::new(
+                    format!("Add to “{}”", playlist.name),
+                    Choice::AddToPlaylist(playlist.id),
+                ));
+            }
+        }
+        self.show_popup(at, entries, cx);
+    }
+
+    fn new_playlist_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let entries = vec![
+            Entry::new("New Empty Playlist", Choice::NewPlaylist),
+            Entry::new(
+                "New Playlist from Current Filter",
+                Choice::NewPlaylistFromFilter,
+            ),
+        ];
+        self.show_popup(at, entries, cx);
+    }
+
+    fn playlist_menu(&mut self, id: i64, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let entries = vec![
+            Entry::new("Rename", Choice::RenamePlaylist(id)),
+            Entry::new("Delete…", Choice::AskDeletePlaylist(id)),
+        ];
+        self.show_popup(at, entries, cx);
+    }
+
+    /// Carries out a context menu entry.
+    fn choose(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.popup.take().map(|popup| popup.at).unwrap_or_default();
+        cx.notify();
+        let result = match choice {
+            Choice::PlayTrack(id) => {
+                self.control(|player| player.play_track(id), cx);
+                Ok(())
+            }
+            Choice::EditTags => {
+                self.edit_tags(cx);
+                Ok(())
+            }
+            Choice::AddToNewPlaylist => {
+                let ids = self.selected_ids();
+                playlists::create_manual(&self.db, "New playlist").and_then(|id| {
+                    playlists::add_tracks(&self.db, id, &ids)?;
+                    self.rename_playlist(id, window, cx);
+                    Ok(())
+                })
+            }
+            Choice::AddToPlaylist(id) => playlists::add_tracks(&self.db, id, &self.selected_ids())
+                .map(|()| {
+                    if let Some(playlist) = self.playlists.iter().find(|p| p.id == id) {
+                        self.status = format!("Added to “{}”", playlist.name).into();
+                    }
+                }),
+            Choice::RemoveFromPlaylist => self.open_playlist.map_or(Ok(()), |playlist| {
+                self.selected_ids()
+                    .into_iter()
+                    .try_for_each(|id| playlists::remove_track(&self.db, playlist, id))
+            }),
+            Choice::MoveUp => self.move_selected(true),
+            Choice::MoveDown => self.move_selected(false),
+            Choice::NewPlaylist => playlists::create_manual(&self.db, "New playlist")
+                .map(|id| self.rename_playlist(id, window, cx)),
+            Choice::NewPlaylistFromFilter => {
+                playlists::create_dynamic(&self.db, "New playlist", &self.filter)
+                    .map(|id| self.rename_playlist(id, window, cx))
+            }
+            Choice::RenamePlaylist(id) => {
+                self.rename_playlist(id, window, cx);
+                Ok(())
+            }
+            Choice::AskDeletePlaylist(id) => {
+                let name = self.playlists.iter().find(|playlist| playlist.id == id);
+                let name = name.map_or("", |playlist| &playlist.name);
+                let entries = vec![
+                    Entry::Label(format!("Delete “{name}”? The files stay.").into()),
+                    Entry::Separator,
+                    Entry::new("Delete Playlist", Choice::DeletePlaylist(id)),
+                    Entry::new("Cancel", Choice::Cancel),
+                ];
+                self.show_popup(at, entries, cx);
+                return;
+            }
+            Choice::DeletePlaylist(id) => {
+                if self.open_playlist == Some(id) {
+                    self.open_playlist = None;
+                }
+                playlists::delete(&self.db, id)
+            }
+            Choice::Cancel => Ok(()),
+        };
+        if let Err(err) = result {
+            self.status = format!("{err:#}").into();
+        }
+        if !matches!(
+            choice,
+            Choice::PlayTrack(_) | Choice::EditTags | Choice::Cancel
+        ) {
+            self.refresh_playlists();
+        }
+    }
+
+    fn selected_ids(&self) -> Vec<i64> {
+        self.selection().iter().map(|track| track.id).collect()
+    }
+
+    /// The open playlist, if its members can be changed by hand.
+    fn manual_playlist(&self) -> Option<&Playlist> {
+        self.playlists.iter().find(|playlist| {
+            Some(playlist.id) == self.open_playlist && playlist.kind == PlaylistKind::Manual
+        })
+    }
+
+    /// Moves the selected tracks of the open playlist by one place.
+    fn move_selected(&mut self, up: bool) -> anyhow::Result<()> {
+        let Some(playlist) = self.manual_playlist() else {
+            return Ok(());
+        };
+        let mut order: Vec<i64> = self.tracks.iter().map(|track| track.id).collect();
+        if !up {
+            order.reverse();
+        }
+        // Tracks already at the edge stay, and so do those stuck behind them.
+        for ix in 1..order.len() {
+            if self.selected.contains(&order[ix]) && !self.selected.contains(&order[ix - 1]) {
+                order.swap(ix, ix - 1);
+            }
+        }
+        if !up {
+            order.reverse();
+        }
+        playlists::set_order(&self.db, playlist.id, &order)
+    }
+
+    /// Shows a playlist, or the library again if it is already shown.
+    fn toggle_playlist(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.open_playlist = (self.open_playlist != Some(id)).then_some(id);
+        self.selected = Rc::default();
+        self.anchor = None;
+        self.refresh_all();
+        cx.notify();
+    }
+
+    fn refresh_playlists(&mut self) {
+        self.load_playlists();
+        if self.open_playlist.is_some() || self.tracks.is_empty() {
+            self.refresh_tracks();
+        }
+    }
+
+    fn load_playlists(&mut self) {
+        match playlists::list(&self.db) {
+            Ok(playlists) => self.playlists = playlists,
+            Err(err) => self.status = format!("{err:#}").into(),
+        }
+    }
+
+    /// Turns the playlist's sidebar row into a text field.
+    fn rename_playlist(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_playlists();
+        let Some(playlist) = self.playlists.iter().find(|playlist| playlist.id == id) else {
+            return;
+        };
+        let name = playlist.name.clone();
+        let input = cx.new(|cx| TextInput::new(name, cx));
+        input.update(cx, |input, cx| input.focus_all(window, cx));
+        let focus = input.focus_handle(cx);
+        let leave = cx.on_blur(&focus, window, |view, window, cx| {
+            view.finish_renaming(true, window, cx)
+        });
+        self.renaming = Some(Renaming {
+            playlist: id,
+            input,
+            _leave: leave,
+        });
+    }
+
+    fn finish_renaming(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(renaming) = self.renaming.take() else {
+            return;
+        };
+        let name = renaming.input.read(cx).text().trim().to_string();
+        if save && !name.is_empty() {
+            if let Err(err) = playlists::rename(&self.db, renaming.playlist, &name) {
+                self.status = format!("{err:#}").into();
+            }
+            self.load_playlists();
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn drag_slider(&mut self, kind: SliderKind, x: Pixels, cx: &mut Context<Self>) {
+        let value = match kind {
+            SliderKind::Seek => self.seek_bounds.value_at(x),
+            SliderKind::Volume => self.volume_bounds.value_at(x),
+        };
+        self.drag = Some((kind, value));
+        if kind == SliderKind::Volume {
+            self.player.set_volume(value);
+        }
+        cx.notify();
+    }
+
+    /// Seeking happens on release: doing it for every move would stutter.
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some((SliderKind::Seek, value)) = self.drag.take() {
+            self.control(|player| player.seek(player.duration().mul_f32(value)), cx);
+        }
+        cx.notify();
+    }
+
+    /// The cover for the art panel: playing, else selected, else first track.
+    fn panel_cover(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<std::sync::Arc<gpui::RenderImage>> {
+        let track = self
+            .player
+            .current()
+            .or_else(|| {
+                let id = self.anchor?;
+                self.tracks.iter().find(|track| track.id == id)
+            })
+            .or(self.tracks.first())?;
+        let source = ArtSource::of(track);
+        let pixels = (SIDEBAR_WIDTH * window.scale_factor()).ceil() as u32;
+        self.art.update(cx, |art, cx| art.get(&source, pixels, cx))
+    }
+
+    /// Applies a change to the active filter, refreshes the track table and
+    /// both facet lists, and notifies the window to re-render.
+    pub fn apply_filter(&mut self, update: impl FnOnce(&mut FilterState), cx: &mut Context<Self>) {
+        update(&mut self.filter);
+        self.open_playlist = None;
+        self.refresh_all();
+        cx.notify();
+    }
+
+    fn refresh_all(&mut self) {
+        self.load_playlists();
+        self.refresh_tracks();
+        self.refresh_facets();
+    }
+
+    fn refresh_tracks(&mut self) {
+        let playlist = self
+            .playlists
+            .iter()
+            .find(|playlist| Some(playlist.id) == self.open_playlist);
+        let tracks = match playlist {
+            Some(playlist) => playlists::tracks_of(&self.db, playlist),
+            None => query::tracks(&self.db, &self.filter),
+        };
+        match tracks {
+            Ok(tracks) => self.tracks = Rc::new(tracks),
+            Err(err) => {
+                self.tracks = Rc::new(Vec::new());
+                self.status = format!("Query failed: {err}").into();
+            }
+        }
+        let shown: HashSet<i64> = self.tracks.iter().map(|track| track.id).collect();
+        if self.selected.iter().any(|id| !shown.contains(id)) {
+            Rc::make_mut(&mut self.selected).retain(|id| shown.contains(id));
+        }
+        self.anchor = self.anchor.filter(|id| shown.contains(id));
+        self.track_table.set_tracks(&self.tracks);
+        self.player.set_pool(self.tracks.clone());
+        let total = self.tracks.iter().filter_map(|track| track.duration_ms);
+        self.total = Duration::from_millis(total.map(|ms| ms.max(0) as u64).sum());
+    }
+
+    fn refresh_facets(&mut self) {
+        let artist_total = if self.open_playlist.is_none() && self.filter.artist_id.is_none() {
+            self.tracks.len()
+        } else {
+            let mut filter = self.filter.clone();
+            filter.artist_id = None;
+            match query::tracks(&self.db, &filter) {
+                Ok(tracks) => tracks.len(),
+                Err(err) => {
+                    self.status = format!("Query failed: {err}").into();
+                    0
+                }
+            }
+        };
+        let album_total = if self.open_playlist.is_none() && self.filter.album_id.is_none() {
+            self.tracks.len()
+        } else {
+            let mut filter = self.filter.clone();
+            filter.album_id = None;
+            match query::tracks(&self.db, &filter) {
+                Ok(tracks) => tracks.len(),
+                Err(err) => {
+                    self.status = format!("Query failed: {err}").into();
+                    0
+                }
+            }
+        };
+        let artists = match query::artists(&self.db, &self.filter) {
+            Ok(artists) => artists,
+            Err(err) => {
+                self.status = format!("Facet query failed: {err}").into();
+                Vec::new()
+            }
+        };
+        let albums = match query::albums(&self.db, &self.filter) {
+            Ok(albums) => albums,
+            Err(err) => {
+                self.status = format!("Facet query failed: {err}").into();
+                Vec::new()
+            }
+        };
+        match libraries::list(&self.db.lock()) {
+            Ok(libraries) => self.sidebar.set_libraries(libraries),
+            Err(err) => self.status = format!("Library query failed: {err}").into(),
+        }
+        self.sidebar
+            .set_facets(artists, artist_total, albums, album_total);
+    }
+}
+
+impl Render for RootView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme.clone();
+        let duration = self.player.duration();
+        let mut elapsed = self.player.elapsed().min(duration);
+        if let Some((SliderKind::Seek, value)) = self.drag {
+            elapsed = duration.mul_f32(value);
+        }
+        let transport = Transport {
+            state: self.player.state(),
+            shuffle: self.player.shuffle(),
+            repeat: self.player.repeat(),
+            position: (!duration.is_zero()).then(|| elapsed.as_secs_f32() / duration.as_secs_f32()),
+        };
+        let cover = self.panel_cover(window, cx);
+        let rows = RowContext {
+            theme: theme.clone(),
+            root: cx.weak_entity(),
+            art: self.art.clone(),
+            selected: self.selected.clone(),
+            playing: self.player.current().map(|track| track.id),
+        };
+        let status = status_bar::Status {
+            item_count: self.tracks.len(),
+            total: self.total,
+            state: self.player.state(),
+            track: self.player.current(),
+            elapsed,
+            message: self.status.clone(),
+            volume: self.player.volume(),
+            volume_db: self.player.volume_db(),
+        };
+
+        let sidebar = (!self.sidebar_hidden).then(|| {
+            let playlists = sidebar::Playlists {
+                list: &self.playlists,
+                open: self.open_playlist,
+                renaming: self
+                    .renaming
+                    .as_ref()
+                    .map(|renaming| (renaming.playlist, renaming.input.clone())),
+            };
+            self.sidebar
+                .render(&theme, &self.filter, playlists, cover, cx)
+                .into_any_element()
+        });
+        let empty = if self.open_playlist.is_some() {
+            "This playlist is empty"
+        } else if self.scanning.is_some() {
+            "Scanning…"
+        } else if self.config.library_roots.is_empty() {
+            "No music yet. Choose File > Add Music Folder…"
+        } else {
+            "No tracks to show"
+        };
+
+        let mut root = div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme.chrome_bg.value()))
+            .text_color(rgb(theme.text.value()))
+            .font_family(FONT_FAMILY)
+            .text_size(px(theme.base_font_size))
+            .key_context("Player")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|view, _: &menu::AddFolder, _, cx| view.pick_folder(cx)))
+            .on_action(cx.listener(|view, _: &menu::RescanLibrary, _, cx| {
+                if view.config.library_roots.is_empty() {
+                    view.status = "Add a music folder first".into();
+                    cx.notify();
+                } else {
+                    view.scan(cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &menu::EditTags, _, cx| view.edit_tags(cx)))
+            .on_action(cx.listener(|view, _: &menu::SelectAll, _, cx| view.select_all(cx)))
+            .on_action(cx.listener(|_, _: &menu::Preferences, _, cx| open_settings(cx)))
+            .on_action(cx.listener(|_, _: &menu::ManageLibraries, _, cx| open_settings(cx)))
+            .on_action(cx.listener(|view, _: &menu::ToggleTheme, _, cx| {
+                let other = if view.config.theme == "dark" {
+                    "light"
+                } else {
+                    "dark"
+                };
+                view.set_theme(other, cx)
+            }))
+            .on_action(cx.listener(|view, _: &menu::ToggleSidebar, _, cx| {
+                view.sidebar_hidden = !view.sidebar_hidden;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &menu::PlayPause, _, cx| {
+                let selected = view.anchor;
+                view.control(|player| player.toggle(selected), cx)
+            }))
+            .on_action(cx.listener(|view, _: &menu::Play, _, cx| {
+                let selected = view.anchor;
+                view.control(|player| player.play(selected), cx)
+            }))
+            .on_action(cx.listener(|view, _: &menu::Pause, _, cx| {
+                // Like the hardware button: a second press resumes.
+                if view.player.state() != PlaybackState::Stopped {
+                    view.control(|player| player.toggle(None), cx)
+                }
+            }))
+            .on_action(cx.listener(|view, _: &menu::Stop, _, cx| view.control(Player::stop, cx)))
+            .on_action(
+                cx.listener(|view, _: &menu::NextTrack, _, cx| view.control(Player::next, cx)),
+            )
+            .on_action(cx.listener(|view, _: &menu::PreviousTrack, _, cx| {
+                view.control(Player::previous, cx)
+            }))
+            .on_action(cx.listener(|view, _: &menu::ToggleShuffle, _, cx| {
+                view.control(|player| player.set_shuffle(!player.shuffle()), cx)
+            }))
+            .on_action(cx.listener(|view, _: &menu::CycleRepeat, _, cx| {
+                view.control(
+                    |player| {
+                        player.set_repeat(match player.repeat() {
+                            RepeatMode::Off => RepeatMode::All,
+                            RepeatMode::All => RepeatMode::One,
+                            RepeatMode::One => RepeatMode::Off,
+                        })
+                    },
+                    cx,
+                )
+            }))
+            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                if let Some((kind, _)) = view.drag {
+                    if event.dragging() {
+                        view.drag_slider(kind, event.position.x, cx);
+                    } else {
+                        // Released outside the window.
+                        view.end_drag(cx);
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _: &MouseUpEvent, _, cx| {
+                    if view.drag.is_some() {
+                        view.end_drag(cx);
+                    }
+                }),
+            )
+            .child(menubar::render(&theme, self.open_menu, cx))
+            .child(transport::render(&theme, &transport, &self.seek_bounds, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .children(sidebar)
+                    .child(self.track_table.render(rows, empty)),
+            )
+            .child(status_bar::render(&theme, status, &self.volume_bounds, cx));
+
+        if let Some(menu_ix) = self.open_menu {
+            root = root
+                .child(menubar::render_backdrop(cx))
+                .child(menubar::render_dropdown(&theme, menu_ix, cx));
+        }
+
+        if let Some(popup) = &self.popup {
+            root = root
+                .child(menubar::render_backdrop(cx))
+                .child(popup::render(&theme, popup, window, cx));
+        }
+
+        root
+    }
+}
+
+fn open_settings(cx: &mut Context<RootView>) {
+    let root = cx.entity();
+    cx.defer(move |cx| settings::open(root, cx));
+}

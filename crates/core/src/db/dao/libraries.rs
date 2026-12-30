@@ -44,6 +44,21 @@ fn find_by_name(conn: &Connection, name: &str) -> anyhow::Result<Option<i64>> {
     Ok(rows.next().transpose()?)
 }
 
+/// Renames a library. Fails if the name is taken.
+pub fn rename(conn: &Connection, id: i64, name: &str) -> anyhow::Result<()> {
+    conn.execute(
+        "UPDATE libraries SET name = ?2 WHERE id = ?1",
+        params![id, name],
+    )?;
+    Ok(())
+}
+
+/// Deletes a library. Its albums stay, without this tag.
+pub fn delete(conn: &Connection, id: i64) -> anyhow::Result<()> {
+    conn.execute("DELETE FROM libraries WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

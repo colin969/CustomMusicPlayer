@@ -21,24 +21,61 @@ session. Verified 2026-12-30.
 - Vulkan: **RADV** driver present (`/usr/share/vulkan/icd.d/radeon_icd.json`);
   `vulkaninfo` available.
 
+## Build speed vs. app speed
+
+The dev profile optimizes only the dependencies listed in `Cargo.toml` (image
+decoding, shader compilation). If something is slow in a debug build, time it in
+a release build (`cargo build --release -p app`) before changing the code.
+GPUI compiles its shaders for every window it opens, so opening one is never
+free.
+
 ## GPUI Linux system deps (all satisfied)
 
 Present via pkg-config: `fontconfig`, `wayland-client`, `xkbcommon`, `xcb`,
 `xkbcommon-x11`, `vulkan`. Nothing to install for GPUI.
 
-## Screenshots (for Visual QA)
+## Testing the UI
 
-- Available: **spectacle** (`/usr/bin/spectacle`, KDE).
-- NOT installed: `import` (ImageMagick), `grim`, `gnome-screenshot`, `Xvfb` /
-  `xvfb-run`.
+Never test against the desktop session or the real library
+(`~/.local/share/custom-music-player`). Two sandboxed ways, both verified here:
 
-## Orchestration workflow
+1. **Headless harness (default)** — `crates/app/tests/ui.rs` (main window) and
+   `editing.rs` (tag editor, playlists, settings) with `tests/common/mod.rs`. Runs the real `RootView` on a temporary DB with real
+   fonts and GPU rendering, but no window or display server. It can click, read
+   view state and save PNGs.
+   - Dialogs are separate windows: `ui.enter_dialog()` sends input and
+     screenshots to the open one, `ui.leave_dialog()` goes back.
+   - System file pickers do not exist here; call what they call instead, e.g.
+     `root.add_folders(..)`.
+   - `cargo test -p app --test ui`; screenshots go to `target/ui-shots/`
+     (2560x1600: 1280x800 at 2x).
+   - Coordinates passed to `click` are 1280x800 window pixels.
+   - Audio goes to a `FakeOutput` (`ui.audio`), so tests are silent; call
+     `ui.advance(..)` to let the player poll run.
+   - Assert on state (`ui.read(|root| ...)`) where possible; use screenshots
+     for layout.
+   - A known defect you are not fixing now gets an `#[ignore = "..."]`d test and
+     an entry under "Open defects" in docs/TASKS.md.
+   - The first build compiles GPUI's test features (a few minutes).
+2. **Real binary** — `scripts/sandbox-shot.sh [out.png] [delay]`. Runs `app` in
+   an invisible `kwin_wayland --virtual` with throwaway XDG dirs, screenshots it
+   with spectacle and cleans up. Use it for what the harness skips: `main.rs`,
+   startup, window setup. It cannot click. It writes a `config.toml` that points
+   at `test_audio`; without one the app starts empty.
 
-- Implementation is delegated with the `task` tool (`agent_type =
-  "general-purpose"`, `model = "deepseek/deepseek-flash"`); the orchestrator
-  verifies each task's "Verify" step from docs/TASKS.md.
-- Visual QA agents are read-only, launched without a `model` override (harness
-  default = vision-capable), and only screenshot/report — never edit code.
+Run tests from the repo root with `--workspace`; inside a crate folder cargo
+tests only that crate. `cargo test -p core` and `cargo test -p app` can run at
+the same time, and unlike `--workspace` one failing does not skip the other. The real audio path has a silent
+test that needs a device: `cargo test -p core real_device -- --ignored`. Keep QA
+images in `target/ui-shots/`, not the repo root.
+
+Not installed: ImageMagick, `grim`, `wtype`, `ydotool`, `cage`, `weston`,
+`Xvfb`. Nothing above needs them.
+
+## Agents and models
+
+See "Who does the work" in docs/PROMPTS.md. In short: the main session
+implements and verifies; subagents are optional and only for independent work.
 
 ## Test Files
 

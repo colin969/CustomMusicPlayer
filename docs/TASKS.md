@@ -1,7 +1,6 @@
 # Task breakdown
 
-Granular, ordered tasks sized for a cheap model working in small bursts. Each
-task is self-contained, lists its dependencies and — critically — how to
+Granular, ordered tasks. Each task is self-contained, lists its dependencies and — critically — how to
 **verify** it (tests or a visual check) before it's considered done.
 
 The architecture this implements lives in [PLAN.md](./PLAN.md); GPUI API notes
@@ -15,23 +14,22 @@ in [gpui/](./gpui/).
 - Dependencies must be done first (listed under each task).
 - Backend tasks (T04–T10, T11–T13) are verifiable with plain `cargo test`
   (no display needed). UI tasks (T14–T22) are verified by building/running and
-  a screenshot comparison (see "Visual QA agent").
+  headless tests and a
+  screenshot comparison (see "Visual QA").
 - Tests use a temporary SQLite DB and a temporary fixture tree — no real music
   library, no committed binary blobs except tiny tag fixtures (a few KB).
 
 ---
 
-## Visual QA agent (recurring, short-lived)
+## Visual QA (after each UI task)
 
-For any UI task (T14–T22) and at the integration stage, spawn a short-lived
-agent that does **not** change code — it only evaluates the running build:
+For any UI task (T14–T22) and at the integration stage:
 
-1. `cargo build` the app.
-2. Run it in the graphical session and capture screenshots with whatever is
-   available (`import`/ImageMagick on X11, `grim` on Wayland, `gnome-screenshot`,
-   `spectacle`).
-3. Compare against the reference images in
-   [docs/reference/](../reference/) and report *specific* deviations.
+1. Add or update headless tests in `crates/app/tests/ui.rs` and take
+   screenshots in both themes (see "Testing the UI" in [TOOLS.md](../TOOLS.md)).
+2. Read the images, compare them against [docs/reference/](./reference/) and
+   list *specific* deviations.
+3. Fix each one, or record it as deferred with the reason.
 
 Checklist (derived from the reference):
 
@@ -46,8 +44,6 @@ Checklist (derived from the reference):
 - Default font renders CJK (Noto Sans CJK JP) at ~12px (9pt); album art is
   smoothly scaled (no nearest-neighbor aliasing).
 
-The agent returns a bullet list of deviations; a human (or the next agent)
-fixes them. Do not fold visual fixes into the QA agent's job.
 
 ---
 
@@ -165,43 +161,60 @@ fixes them. Do not fold visual fixes into the QA agent's job.
 
 ---
 
-## Phase D — UI (verified by build + Visual QA agent)
+## Phase D — UI (verified by headless tests + Visual QA)
 
-### T14 — App shell
+### Open defects
+
+None. The seven found when validating T14–T16 (2026-12-30) are fixed and
+covered by tests in `crates/app/tests/ui.rs` and `crates/core/src/scan.rs`.
+List new ones here.
+
+### Deferred
+
+- Output device dropdown (in the reference's transport bar): the engine only
+  opens the default device. Needs device listing in `core::engine` first.
+- Crossfade: the config fields exist, but the engine does not crossfade, so
+  the Preferences window does not offer it.
+- Drag and drop into playlists: tracks are added with the context menu.
+- File > Undo/Redo and Help > About are still stubs (T26).
+- A field stored as separate entries is shown joined with `; ` in the tag
+  editor, and becomes one entry when it is edited (PLAN.md §5.2).
+
+### ✅ T14 — App shell
 - Menu bar (File/Edit/View/Playback/Library/Help) via `cx.set_menus` + actions;
   three-pane layout skeleton (sidebar | track area), status bar placeholder;
   theme applied end-to-end.
-- Verify: builds; Visual QA agent checks the shell matches the reference frame.
+- Verify: builds; Visual QA checks the shell matches the reference frame.
 
-### T15 — Track table
+### ✅ T15 — Track table
 - Grouped virtualized list (album header rows + track rows) using
   `uniform_list`/data-table pattern; columns Artist | # | Title | Album | Year |
   Bit rate | Length; themed.
 - Verify: builds; QA screenshot vs. reference grouping/columns.
 
-### T16 — Sidebar facets
+### ✅ T16 — Sidebar facets
 - Artist + Album facet lists with `All (N)` rows and live counts; selection
   writes `FilterState` and refreshes the table.
 - Verify: builds; QA screenshot; manual check that clicking a facet filters the
   table.
 
-### T17 — Album art
+### ✅ T17 — Album art
 - Shared image cache; art panel (bottom-left) + per-group thumbnails; smooth
   scaling; cover extraction from T06 wired in.
 - Verify: builds; QA screenshot — art is crisp at thumbnail and panel sizes.
 
-### T18 — Transport + status bar
+### ✅ T18 — Transport + status bar
 - Play/pause/next/prev/stop/seek/volume wired to T11/T12; status bar shows
   counts, now-playing, totals, codec line.
 - Verify: builds; manual playback of a fixture; status bar updates live.
 
-### T19 — Library filter UI
+### ✅ T19 — Library filter UI
 - Multiselect in the sidebar (seeded libraries), scopes table + playback via
   `FilterState.library_ids`; "show everything" default.
 - Verify: builds; manual check that selecting Soundtrack hides non-matching
   albums from list and shuffle pool.
 
-### T20 — Tag editor dialog
+### ✅ T20 — Tag editor dialog
 - Tabs Metadata / Details / ReplayGain / Artwork; two-column Name/Value table;
   Tools / OK / Cancel / Apply; status bar.
 - Edit → `metadata::write` back to file + DB update + artist/album reconcile
@@ -209,13 +222,13 @@ fixes them. Do not fold visual fixes into the QA agent's job.
 - Verify: builds; manual edit of a title on a fixture updates file tags
   (re-read confirms) and DB.
 
-### T21 — Playlist UI
+### ✅ T21 — Playlist UI
 - Create/list/rename/delete playlists; manual playlist: add albums/songs with
   drag or context menu; dynamic playlist: create from current filter/search.
 - Verify: builds; manual — dynamic playlist reflects a later scan change;
   manual playlist keeps order.
 
-### T22 — Settings + persistence
+### ✅ T22 — Settings + persistence
 - Config save/load: library roots, restore-filter-on-startup, gapless/crossfade,
   active theme, last filter state.
 - Verify: unit tests for config round-trip; manual restart restores theme +
@@ -238,14 +251,14 @@ fixes them. Do not fold visual fixes into the QA agent's job.
   live.
 
 ### T25 — Visual QA passes (full)
-- Run the Visual QA agent against the complete build for both light and dark
+- Run Visual QA against the complete build for both light and dark
   themes; resolve all layout deviations.
 - Verify: QA report lists no critical deviations from the reference.
 
 ### T26 — Polish
 - Key bindings + menu completeness; keyboard navigation; dark-theme QA; empty
   states (no library); startup without a config file.
-- Verify: manual pass + final Visual QA agent run.
+- Verify: manual pass + final Visual QA run.
 
 ---
 
@@ -262,4 +275,4 @@ T04/T08 → T14 → (T15..T22)
 T22 → T23 → T24 → T25 → T26
 ```
 
-Visual QA agent runs after each of T14–T22 and again at T25/T26.
+Visual QA runs after each of T14–T22 and again at T25/T26.

@@ -6,7 +6,7 @@ compiled/tested; signatures are current. `core` is the backend crate
 `core::…` (`use core::query;` etc.).
 
 No `library` facade exists yet — the UI holds a `Db` and calls the modules
-directly. There is also no config-file/dirs helper yet (T22 adds persistence).
+directly. File locations are in `app::ui::Files`.
 
 ## Database — `core::db`
 
@@ -47,7 +47,7 @@ String` (track artists, `"; "`), `gain_db: f64` (effective gain, see Gain).
 `ArtistFacet { id, name, count }`, `AlbumFacet { id, title, count }` — counts
 are track counts, scoped by the other active filters.
 
-Ordering of `tracks()`: album title (NOCASE), disc, track, title. `missing=1`
+Ordering of `tracks()`: album title (NOCASE), album id, disc, track, title. `missing=1`
 tracks are excluded.
 
 ## Metadata — `core::metadata`
@@ -65,9 +65,26 @@ Vec<String>, genre: String, year: Option<i32>, track_number/total_tracks/
 disc_number/total_discs: Option<u32>, comment: String, duration_ms: u64,
 bitrate: u32, sample_rate: u32, channels: u8, codec: String`.
 
-`TagEdits` (all `Option`; `None` = unchanged): `title, artists: Option<Vec
-<String>>, album, album_artists, composers, performers, genre, year, track_number,
-total_tracks, disc_number, total_discs, comment`.
+`TrackMetadata.raw: RawTexts { artists, album_artists, composers, performers,
+genre }` holds the same fields as unsplit text, for the tag editor. Everything
+else uses the split values.
+
+`TagEdits` (`None` = unchanged): texts `title, artists, album, album_artists,
+composers, performers, genre, comment: Option<String>`, written exactly as given
+(empty removes the field); `year, track_number, total_tracks, disc_number,
+total_discs: Option<Option<_>>` and `cover: Option<Option<Vec<u8>>>`, where
+`Some(None)` removes. `write` edits a copy and renames it over the original.
+
+## Edit — `core::edit`
+
+```rust
+pub struct TrackEdit { track_id, path, tags: TagEdits }
+pub struct LibraryEdits { track_gain_db, album_gain_db: Option<Option<f64>>, libraries: Vec<(i64, bool)> }
+pub fn apply(db, &[TrackEdit], &LibraryEdits) -> anyhow::Result<Vec<String>>; // one message per failed file
+```
+
+Writes the files, then updates the library the way a scan would. Blocking: call
+it in the background, then `RootView::library_changed`.
 
 ## Scan — `core::scan`
 
@@ -79,8 +96,15 @@ pub const AUDIO_EXTENSIONS: &[&str]; // flac mp3 ogg opus m4a aac wav ape wv
 ```
 
 `ScanEvent` variants: `Started{total}`, `Progress{scanned,total,path}`, `Added
-{path}`, `Updated{path}`, `Missing{path}`, `Finished{stats}`.
-`ScanStats { added, updated, unchanged, missing }`.
+{path}`, `Updated{path}`, `Missing{path}`, `Failed{path,error}`,
+`Finished{stats}`.
+`ScanStats { added, updated, unchanged, missing, failed }`. Unreadable files are
+counted in `failed` and skipped. `scan` locks the DB per file, so queries work
+while it runs.
+
+Tracks outside `roots` are marked missing, so do not scan with an empty list.
+An album whose tracks were all retagged keeps its id, gain and libraries; a
+split-off album inherits them; emptied albums are deleted.
 
 ## Playlists — `core::playlists`
 
@@ -95,6 +119,8 @@ pub fn delete(db, id) -> anyhow::Result<()>;
 pub fn add_tracks(db, playlist_id, &[i64]) -> anyhow::Result<()>;
 pub fn remove_track(db, playlist_id, track_id) -> anyhow::Result<()>;
 pub fn resolve(db, playlist_id) -> anyhow::Result<Vec<i64>>; // manual order / dynamic re-query
+pub fn tracks_of(db, &Playlist) -> anyhow::Result<Vec<TrackRow>>;
+pub fn set_order(db, playlist_id, &[i64]) -> anyhow::Result<()>;
 ```
 
 ## Queue (pure logic) — `core::queue`
@@ -120,12 +146,14 @@ pub struct SplitMix64; // SplitMix64::new(seed), .below(n) -> index in [0,n)
 pub enum PlaybackState { Stopped, Playing, Paused }
 pub struct Engine;
 impl Engine {
-    pub fn new() -> anyhow::Result<Engine>;   // opens default device (~250ms buffer)
+    pub fn new() -> anyhow::Result<Engine>;   // opens default device (2 x ~85 ms buffer)
     pub fn play_path(&self, path: &Path, gain_db: f64) -> anyhow::Result<()>;
     pub fn set_master_volume(&self, volume: f32);
     pub fn master_volume(&self) -> f32;
     pub fn pause(&self);  pub fn resume(&self);  pub fn stop(&self);
-    pub fn seek(&self, pos: Duration) -> anyhow::Result<()>;
+    pub fn seek(&self, pos: Duration);        // returns at once
+    pub fn check(&self) -> anyhow::Result<()>; // logs dropouts; Err = device lost, open a new Engine
+    pub fn dropouts(&self) -> u32;
     pub fn elapsed(&self) -> Duration;
     pub fn is_finished(&self) -> bool;
     pub fn state(&self) -> PlaybackState;
@@ -134,6 +162,48 @@ impl Engine {
 }
 pub fn sine_wave_wav(sample_rate: u32, freq: f32, seconds: f32) -> Vec<u8>;
 ```
+
+## Player (transport logic) — `core::player`
+
+Use this from the UI rather than `Engine` directly. It owns the queue, gapless
+preloading, shuffle/repeat, volume, and skipping of unplayable files.
+
+```rust
+pub trait Output { /* play_now, enqueue, queued, pause, resume, stop, seek, elapsed, set_volume, check */ }
+impl Output for Engine {}
+pub type OpenOutput = Box<dyn Fn() -> anyhow::Result<Box<dyn Output>>>;
+impl Player {
+    pub fn new(open: OpenOutput, seed: u64) -> Self;   // device opens on first play
+    pub fn set_pool(&mut self, Rc<Vec<TrackRow>>);     // the current filter's tracks
+    pub fn play_track(&mut self, id: i64);  pub fn play / toggle(&mut self, preferred: Option<i64>);
+    pub fn pause / stop / next / previous(&mut self);  pub fn seek(&mut self, Duration);
+    pub fn set_shuffle / set_repeat / set_gapless / set_volume(&mut self, ..);
+    pub fn tick(&mut self);                            // poll while playing
+    pub fn state / current / elapsed / duration / shuffle / repeat / volume(&self);
+    pub fn take_error(&mut self) -> Option<String>;
+}
+```
+
+**The audio callback must never block.** Each track is read, decoded and
+resampled to the device format on its own thread (`core::readahead`), about
+10 s ahead, into a lock-free ring; the callback only copies samples. Do not
+append a `Decoder` to the rodio player directly: a slow disk read would then
+stall the callback and cause a buffer underrun. If the ring does run dry,
+silence plays and the position waits. `Player::tick` reopens a lost device and
+resumes. Volume is available in decibels as `Player::volume_db`.
+
+`Engine::play_path` *queues* when gapless is on; `Engine::play_now` cuts.
+
+## Cover art — `core::art`
+
+```rust
+pub fn find_cover(track: &Path) -> Option<Vec<u8>>; // embedded, else cover/folder/front/album.{jpg,jpeg,png,webp}
+```
+
+`fingerprint(track) -> Option<u64>` changes when the cover might have.
+
+In the UI go through `app::ui::art::ArtCache`, which loads in the background,
+keeps small copies on disk and scales to the exact pixel size.
 
 ## Gain — `core::gain`
 
@@ -150,28 +220,28 @@ Effective gain is already computed in SQL and exposed as `TrackRow.gain_db`
 ## Config — `core::config`
 
 ```rust
+pub struct Config { library_roots, theme: String, restore_filter: bool, playback: PlaybackConfig } // TOML
+pub struct SavedState { volume, shuffle, repeat, filter }                                          // JSON
+// Both: load(path) (defaults if there is no file, an error if it is broken), save(path) (atomic).
 pub struct PlaybackConfig { pub gapless_enabled: bool, pub crossfade_ms: u64 }
 // Default: gapless_enabled=true, crossfade_ms=0. Serialize/Deserialize.
 ```
 
-## DAO (rarely needed directly; for T20 tag write-back) — `core::db::dao`
+## DAO (rarely needed directly) — `core::db::dao`
 
 `tracks::{find_by_id, find_by_path, insert, update, set_gain, mark_missing,
-artists_for}` · `albums::{find_or_create(AlbumUpsert), by_key, set_gain,
+artists_for}` · `albums::{find_or_create(AlbumUpsert), by_id, by_key, rename, set_gain,
 set_libraries, album_artists, libraries_for}` · `artists::find_or_create` ·
-`libraries::{find_or_create, list}`. `AlbumUpsert`/`TrackUpsert` mirror the
+`libraries::{find_or_create, list, rename, delete}`. `AlbumUpsert`/`TrackUpsert` mirror the
 tables; `TrackUpsert.track_artists: Vec<(role, name)>` where role ∈
 `"artist"|"composer"|"performer"`. All take `&Connection`.
-
-Tag-edit reconcile recipe (T20): `metadata::write` → `scan::album_key` for the
-new key → `albums::find_or_create` → `tracks::update` (new album_id + fields).
 
 ## Theme — `app::theme` (crate `app`)
 
 ```rust
 pub struct Theme {
     pub chrome_bg: Rgb, pub list_bg: Rgb, pub gridline: Rgb, pub text: Rgb,
-    pub accent: Rgb, pub selection: Rgb, pub row_height: f32, pub base_font_size: f32,
+    pub accent: Rgb, pub selection: Rgb, pub hover: Rgb, pub row_height: f32, pub base_font_size: f32,
 }
 impl Theme {
     pub fn light() -> Self;  pub fn dark() -> Self;
@@ -197,5 +267,5 @@ pub struct Rgb(u32);  // Rgb::value() -> u32 for gpui::rgb(rgb.value())
   already joined with `"; "` in `TrackRow`.
 - `.opus` is scanned but symphonia cannot decode Opus (no codec) — hide/avoid
   for playback; FLAC/MP3/OGG-Vorbis/M4A/WAV work.
-- Engine is a one-file-at-a-time primitive; queue/cursor integration is the
-  UI's job (T18).
+- UI commands are actions in `ui::menu`; `RootView` handles them. They only
+  arrive while something inside `RootView` has focus.

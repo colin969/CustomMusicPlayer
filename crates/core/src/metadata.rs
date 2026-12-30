@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
-use lofty::picture::PictureType;
+use lofty::picture::{Picture, PictureType};
 use lofty::tag::{Accessor, ItemKey, Tag};
 
 const MULTI_SEPARATOR: &str = "; ";
@@ -36,24 +36,41 @@ pub struct TrackMetadata {
     pub sample_rate: u32,
     pub channels: u8,
     pub codec: String,
+    pub raw: RawTexts,
 }
 
-/// Fields the tag editor may change. `None` fields are left untouched.
-#[derive(Debug, Clone, Default)]
+/// Fields that may hold several values, as they are in the file: neither
+/// split, trimmed nor deduplicated. Separate entries are joined with `; `.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawTexts {
+    pub artists: String,
+    pub album_artists: String,
+    pub composers: String,
+    pub performers: String,
+    pub genre: String,
+}
+
+/// Fields the tag editor may change. `None` fields are left untouched. For
+/// texts an empty value, and for numbers and the cover `Some(None)`, removes
+/// the field. Texts are written exactly as given: several values are separated
+/// with `;` by whoever writes them.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TagEdits {
     pub title: Option<String>,
-    pub artists: Option<Vec<String>>,
+    pub artists: Option<String>,
     pub album: Option<String>,
-    pub album_artists: Option<Vec<String>>,
-    pub composers: Option<Vec<String>>,
-    pub performers: Option<Vec<String>>,
+    pub album_artists: Option<String>,
+    pub composers: Option<String>,
+    pub performers: Option<String>,
     pub genre: Option<String>,
-    pub year: Option<i32>,
-    pub track_number: Option<u32>,
-    pub total_tracks: Option<u32>,
-    pub disc_number: Option<u32>,
-    pub total_discs: Option<u32>,
+    pub year: Option<Option<i32>>,
+    pub track_number: Option<Option<u32>>,
+    pub total_tracks: Option<Option<u32>>,
+    pub disc_number: Option<Option<u32>>,
+    pub total_discs: Option<Option<u32>>,
     pub comment: Option<String>,
+    /// Encoded image (JPEG or PNG).
+    pub cover: Option<Option<Vec<u8>>>,
 }
 
 /// Reads metadata from `path`, using lofty's primary tag (falling back to the
@@ -93,6 +110,13 @@ pub fn read(path: &Path) -> anyhow::Result<TrackMetadata> {
         sample_rate: properties.sample_rate().unwrap_or(0),
         channels: properties.channels().unwrap_or(0),
         codec: codec_name(tagged_file.file_type()).to_owned(),
+        raw: RawTexts {
+            artists: raw_text(tag, ItemKey::TrackArtist),
+            album_artists: raw_text(tag, ItemKey::AlbumArtist),
+            composers: raw_text(tag, ItemKey::Composer),
+            performers: raw_text(tag, ItemKey::Performer),
+            genre: raw_text(tag, ItemKey::Genre),
+        },
     })
 }
 
@@ -113,22 +137,47 @@ pub fn split_multi(s: &str) -> Vec<String> {
 }
 
 /// Writes `edits` back to `path`, leaving `None` fields untouched.
+///
+/// The change is made to a copy that then replaces the file, so an error or
+/// crash cannot leave a damaged file, and a track being played (which keeps
+/// the old file open) is not disturbed.
 pub fn write(path: &Path, edits: &TagEdits) -> anyhow::Result<()> {
+    let tag_context = || format!("failed to write metadata to {}", path.display());
+    let permissions = std::fs::metadata(path)
+        .with_context(tag_context)?
+        .permissions();
+    anyhow::ensure!(!permissions.readonly(), "{} is read-only", path.display());
     let mut tagged_file = lofty::read_from_path(path)
         .with_context(|| format!("failed to read metadata from {}", path.display()))?;
     let tag_type = tagged_file.primary_tag_type();
     if tagged_file.tag(tag_type).is_none() {
-        tagged_file.insert_tag(Tag::new(tag_type));
+        // Start from the file's other tag, if any: once a primary tag exists
+        // it is the only one read.
+        let mut tag = tagged_file
+            .first_tag()
+            .cloned()
+            .unwrap_or_else(|| Tag::new(tag_type));
+        tag.re_map(tag_type);
+        tagged_file.insert_tag(tag);
     }
     let tag = tagged_file
         .tag_mut(tag_type)
         .context("failed to prepare tag for writing")?;
-    apply_edits(tag, edits);
+    apply_edits(tag, edits)?;
 
-    tagged_file
-        .save_to_path(path, WriteOptions::default())
-        .with_context(|| format!("failed to write metadata to {}", path.display()))?;
-    Ok(())
+    let name = path.file_name().context("not a file path")?;
+    let copy = path.with_file_name(format!(".{}.cmp-tmp", name.to_string_lossy()));
+    let result = (|| {
+        std::fs::copy(path, &copy)?;
+        tagged_file.save_to_path(&copy, WriteOptions::default())?;
+        std::fs::File::open(&copy)?.sync_all()?;
+        std::fs::rename(&copy, path)?;
+        anyhow::Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&copy);
+    }
+    result.with_context(tag_context)
 }
 
 /// Returns the raw bytes of the embedded cover picture, preferring a front
@@ -149,61 +198,71 @@ pub fn extract_cover(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-fn apply_edits(tag: &mut Tag, edits: &TagEdits) {
-    if let Some(title) = &edits.title {
-        tag.set_title(title.clone());
-    }
-    if let Some(album) = &edits.album {
-        tag.set_album(album.clone());
-    }
-    if let Some(genre) = &edits.genre {
-        tag.set_genre(genre.clone());
-    }
-    if let Some(comment) = &edits.comment {
-        tag.set_comment(comment.clone());
-    }
-    if let Some(artists) = &edits.artists {
-        insert_multi(tag, ItemKey::TrackArtist, artists);
-    }
-    if let Some(album_artists) = &edits.album_artists {
-        insert_multi(tag, ItemKey::AlbumArtist, album_artists);
-    }
-    if let Some(composers) = &edits.composers {
-        insert_multi(tag, ItemKey::Composer, composers);
-    }
-    if let Some(performers) = &edits.performers {
-        insert_multi(tag, ItemKey::Performer, performers);
+fn apply_edits(tag: &mut Tag, edits: &TagEdits) -> anyhow::Result<()> {
+    let texts = [
+        (ItemKey::TrackTitle, &edits.title),
+        (ItemKey::AlbumTitle, &edits.album),
+        (ItemKey::TrackArtist, &edits.artists),
+        (ItemKey::AlbumArtist, &edits.album_artists),
+        (ItemKey::Composer, &edits.composers),
+        (ItemKey::Performer, &edits.performers),
+        (ItemKey::Genre, &edits.genre),
+        (ItemKey::Comment, &edits.comment),
+    ];
+    for (key, value) in texts {
+        if let Some(value) = value {
+            tag.remove_key(key);
+            if !value.trim().is_empty() {
+                tag.insert_text(key, value.clone());
+            }
+        }
     }
     if let Some(year) = edits.year {
         tag.remove_key(ItemKey::Year);
-        let _ = tag.insert_text(ItemKey::RecordingDate, year.to_string());
+        tag.remove_key(ItemKey::RecordingDate);
+        if let Some(year) = year {
+            tag.insert_text(ItemKey::RecordingDate, year.to_string());
+        }
     }
-    if let Some(number) = edits.track_number {
-        tag.set_track(number);
+    match edits.track_number {
+        Some(Some(number)) => tag.set_track(number),
+        Some(None) => tag.remove_track(),
+        None => {}
     }
-    if let Some(total) = edits.total_tracks {
-        tag.set_track_total(total);
+    match edits.total_tracks {
+        Some(Some(total)) => tag.set_track_total(total),
+        Some(None) => tag.remove_track_total(),
+        None => {}
     }
-    if let Some(number) = edits.disc_number {
-        tag.set_disk(number);
+    match edits.disc_number {
+        Some(Some(number)) => tag.set_disk(number),
+        Some(None) => tag.remove_disk(),
+        None => {}
     }
-    if let Some(total) = edits.total_discs {
-        tag.set_disk_total(total);
+    match edits.total_discs {
+        Some(Some(total)) => tag.set_disk_total(total),
+        Some(None) => tag.remove_disk_total(),
+        None => {}
     }
+    if let Some(cover) = &edits.cover {
+        while !tag.pictures().is_empty() {
+            tag.remove_picture(0);
+        }
+        if let Some(bytes) = cover {
+            let mut picture = Picture::from_reader(&mut bytes.as_slice())
+                .context("the cover is not a supported image")?;
+            picture.set_pic_type(PictureType::CoverFront);
+            tag.push_picture(picture);
+        }
+    }
+    Ok(())
 }
 
-fn insert_multi(tag: &mut Tag, key: ItemKey, values: &[String]) {
-    let joined = values
-        .iter()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .collect::<Vec<_>>()
-        .join(MULTI_SEPARATOR);
-    if joined.is_empty() {
-        tag.remove_key(key);
-    } else {
-        let _ = tag.insert_text(key, joined);
-    }
+fn raw_text(tag: Option<&Tag>, key: ItemKey) -> String {
+    let entries: Vec<&str> = tag
+        .map(|tag| tag.get_strings(key).collect())
+        .unwrap_or_default();
+    entries.join(MULTI_SEPARATOR)
 }
 
 fn get_text(tag: Option<&Tag>, key: ItemKey) -> String {
@@ -375,14 +434,14 @@ mod tests {
     fn write_updates_multi_value_and_numeric_fields() -> anyhow::Result<()> {
         let path = temp_copy("tone.flac");
         let edits = TagEdits {
-            artists: Some(vec!["X".to_owned(), "Y".to_owned()]),
-            album_artists: Some(vec!["AA".to_owned(), "BB".to_owned()]),
+            artists: Some("X; Y".to_owned()),
+            album_artists: Some("AA;BB".to_owned()),
             genre: Some("Rock; Jazz".to_owned()),
-            year: Some(2024),
-            track_number: Some(5),
-            total_tracks: Some(9),
-            disc_number: Some(2),
-            total_discs: Some(3),
+            year: Some(Some(2024)),
+            track_number: Some(Some(5)),
+            total_tracks: Some(Some(9)),
+            disc_number: Some(Some(2)),
+            total_discs: Some(Some(3)),
             comment: Some("Updated comment".to_owned()),
             ..TagEdits::default()
         };
@@ -401,6 +460,117 @@ mod tests {
         assert_eq!(after.title, "Tone One");
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+        Ok(())
+    }
+
+    /// Tags this app does not know must come through an edit untouched.
+    #[test]
+    fn write_keeps_unknown_tags_and_leaves_no_copy_behind() -> anyhow::Result<()> {
+        use lofty::config::ParseOptions;
+        use lofty::flac::FlacFile;
+        use lofty::mpeg::MpegFile;
+        use std::fs::File;
+
+        let dir = crate::db::TempDb::new()?;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let edits = TagEdits {
+            title: Some("New".into()),
+            track_number: Some(Some(7)),
+            ..TagEdits::default()
+        };
+
+        let flac = dir.dir().join("a.flac");
+        std::fs::copy(fixtures.join("tone.flac"), &flac)?;
+        let mut file = FlacFile::read_from(&mut File::open(&flac)?, ParseOptions::new())?;
+        let tags = file.vorbis_comments_mut().context("no comments")?;
+        tags.push("DEEZER_TRACK_ID".into(), "4408124441".into());
+        tags.push("BARCODE".into(), "700087668291".into());
+        file.save_to_path(&flac, WriteOptions::default())?;
+        write(&flac, &edits)?;
+        let file = FlacFile::read_from(&mut File::open(&flac)?, ParseOptions::new())?;
+        let tags = file.vorbis_comments().context("no comments")?;
+        assert_eq!(tags.get("DEEZER_TRACK_ID"), Some("4408124441"));
+        assert_eq!(tags.get("BARCODE"), Some("700087668291"));
+        assert_eq!(tags.get("TITLE"), Some("New"));
+
+        let mp3 = dir.dir().join("b.mp3");
+        std::fs::copy(fixtures.join("second.mp3"), &mp3)?;
+        let mut file = MpegFile::read_from(&mut File::open(&mp3)?, ParseOptions::new())?;
+        let tags = file.id3v2_mut().context("no id3v2")?;
+        tags.insert_user_text("DEEZER_TRACK_ID".into(), "44".into());
+        file.save_to_path(&mp3, WriteOptions::default())?;
+        write(&mp3, &edits)?;
+        let file = MpegFile::read_from(&mut File::open(&mp3)?, ParseOptions::new())?;
+        let tags = file.id3v2().context("no id3v2")?;
+        assert_eq!(tags.get_user_text("DEEZER_TRACK_ID"), Some("44"));
+
+        let names: Vec<_> = std::fs::read_dir(dir.dir())?
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains("tmp"))
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn raw_texts_are_kept_exactly_and_still_split_for_the_library() -> anyhow::Result<()> {
+        let dir = crate::db::TempDb::new()?;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for name in ["tone.flac", "second.mp3"] {
+            let path = dir.dir().join(name);
+            std::fs::copy(fixtures.join(name), &path)?;
+            let text = "Aki ;Bo;; Aki".to_string();
+            write(
+                &path,
+                &TagEdits {
+                    artists: Some(text.clone()),
+                    genre: Some(text.clone()),
+                    ..TagEdits::default()
+                },
+            )?;
+            let meta = read(&path)?;
+            assert_eq!((&meta.raw.artists, &meta.raw.genre), (&text, &text));
+            assert_eq!(meta.artists, ["Aki", "Bo"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_clears_fields_and_replaces_the_cover() -> anyhow::Result<()> {
+        let dir = crate::db::TempDb::new()?;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let cover = std::fs::read(fixtures.join("cover.png"))?;
+        for name in ["tone.flac", "second.mp3"] {
+            let path = dir.dir().join(name);
+            std::fs::copy(fixtures.join(name), &path)?;
+            write(
+                &path,
+                &TagEdits {
+                    year: Some(None),
+                    track_number: Some(None),
+                    total_tracks: Some(None),
+                    genre: Some(String::new()),
+                    cover: Some(Some(cover.clone())),
+                    ..TagEdits::default()
+                },
+            )?;
+            let meta = read(&path)?;
+            assert_eq!(
+                (meta.year, meta.track_number, meta.total_tracks),
+                (None, None, None)
+            );
+            assert_eq!(meta.genre, "");
+            assert!(!meta.title.is_empty());
+            assert_eq!(extract_cover(&path)?.as_ref(), Some(&cover));
+            write(
+                &path,
+                &TagEdits {
+                    cover: Some(None),
+                    ..TagEdits::default()
+                },
+            )?;
+            assert_eq!(extract_cover(&path)?, None);
+        }
         Ok(())
     }
 }

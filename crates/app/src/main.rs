@@ -1,16 +1,12 @@
 use std::borrow::Cow;
 
-use gpui::{
-    App, AppContext, Bounds, Context, IntoElement, ParentElement, QuitMode, Render, SharedString,
-    Styled, TaskExt, Window, WindowBounds, WindowOptions, div, px, rgb, size,
-};
+use app::assets::Assets;
+use app::ui::{self, Files, RootView, Services, keys, menu};
+use core::config::{Config, SavedState};
+use core::db::Db;
+use core::engine::Engine;
+use gpui::{App, AppContext, Bounds, QuitMode, TaskExt, WindowBounds, WindowOptions, size};
 use gpui_platform::application;
-
-/// Default UI font family. The family is bundled (OFL-licensed Noto Sans CJK JP
-/// OTFs in `crates/app/assets/fonts/`) and registered at startup via
-/// `cx.text_system().add_fonts(...)`, so rendering is deterministic across
-/// machines and covers Latin + kana/kanji without falling back to fontconfig.
-const FONT_FAMILY: &str = "Noto Sans CJK JP";
 
 fn load_bundled_fonts(cx: &App) {
     let fonts: Vec<Cow<'static, [u8]>> = vec![
@@ -22,31 +18,62 @@ fn load_bundled_fonts(cx: &App) {
         .expect("failed to load bundled Noto Sans CJK JP fonts");
 }
 
-struct HelloWorld {
-    text: SharedString,
+fn register_actions(cx: &mut App) {
+    cx.on_action(|_: &menu::Quit, cx| cx.quit());
+    cx.on_action(|_: &menu::Undo, _cx| eprintln!("[menu] Undo (not implemented yet)"));
+    cx.on_action(|_: &menu::Redo, _cx| eprintln!("[menu] Redo (not implemented yet)"));
+    cx.on_action(|_: &menu::About, _cx| {
+        eprintln!("[menu] About Custom Music Player (not implemented yet)")
+    });
+
+    keys::bind(cx);
+    cx.set_menus(menu::gpui_menus());
 }
 
-impl Render for HelloWorld {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .justify_center()
-            .items_center()
-            .bg(rgb(0x505050))
-            .font_family(FONT_FAMILY)
-            .text_size(px(12.0))
-            .text_color(rgb(0xffffff))
-            .child(self.text.clone())
+fn open_library() -> Db {
+    match ui::open_default_db() {
+        Ok(db) => db,
+        Err(err) => {
+            eprintln!("{err}; falling back to an in-memory database");
+            Db::open_in_memory().expect("failed to open in-memory database")
+        }
+    }
+}
+
+/// Loads the settings. A file with a mistake is set aside, because the next
+/// change in the app would overwrite it.
+fn load_config(files: &Files) -> (Config, Option<String>) {
+    match Config::load(&files.config) {
+        Ok(config) => (config, None),
+        Err(err) => {
+            eprintln!("{err:#}");
+            let aside = files.config.with_extension("toml.broken");
+            let notice = match std::fs::copy(&files.config, &aside) {
+                Ok(_) => format!("Settings not read, see {}", aside.display()),
+                Err(_) => format!("Settings not read: {err}"),
+            };
+            (Config::default(), Some(notice))
+        }
     }
 }
 
 fn main() {
     application()
+        .with_assets(Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
             load_bundled_fonts(cx);
-            let bounds = Bounds::centered(None, size(px(500.0), px(500.0)), cx);
+            register_actions(cx);
+
+            let db = open_library();
+            let files = Files::default_location();
+            let (config, notice) = load_config(&files);
+            let state = SavedState::load(&files.state).unwrap_or_else(|err| {
+                eprintln!("{err:#}");
+                SavedState::default()
+            });
+            let theme = ui::load_theme(&config.theme);
+            let bounds = Bounds::centered(None, size(gpui::px(1280.0), gpui::px(800.0)), cx);
             cx.open_window(
                 WindowOptions {
                     titlebar: Some(gpui::TitlebarOptions {
@@ -56,10 +83,20 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                |_, cx| {
-                    cx.new(|_| HelloWorld {
-                        text: "Hello, 世界! カスタム・ミュージックプレーヤー".into(),
-                    })
+                |window, cx| {
+                    // Dialogs do not outlive the main window.
+                    window.on_window_should_close(cx, |_, cx| {
+                        cx.quit();
+                        true
+                    });
+                    let services = Services {
+                        config,
+                        state,
+                        files: Some(files),
+                        notice,
+                        open_output: Box::new(|| Ok(Box::new(Engine::new()?))),
+                    };
+                    cx.new(|cx| RootView::new(db, theme, services, window, cx))
                 },
             )
             .detach_and_log_err(cx);

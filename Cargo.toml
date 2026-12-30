@@ -1,3 +1,15 @@
 [workspace]
 members = ["crates/core", "crates/app"]
 resolver = "2"
+
+# Too slow unoptimized: decoding covers, and compiling the UI's shaders, which
+# GPUI does again for every window it opens.
+[profile.dev.package]
+image = { opt-level = 3 }
+zune-jpeg = { opt-level = 3 }
+png = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+naga = { opt-level = 3 }
+wgpu-core = { opt-level = 3 }
+wgpu-hal = { opt-level = 3 }

@@ -261,11 +261,14 @@ Playback/shuffle can be scoped to a playlist instead of the active filter.
   sample-rate/channels/codec (lofty's properties), embedded art frames.
 - `split_multi(s) -> Vec<String>` on `;` (trim, dedupe, drop empty).
 - `write(path, edited_fields)`: writes only the fields the user changed;
-  multi-value fields are joined back with `; `.
+  texts are written exactly as typed in the tag editor, where the user adds
+  the `;` separators. Splitting happens only when the library reads them.
 - Art extraction: pick embedded cover (prefer front cover), else folder scan
-  (`cover.*`, `folder.*`), decode to a normalized RGBA bitmap, hash it, cache
-  to `$XDG_CACHE_HOME/custom-music-player/covers/<hash>.<ext>`, plus a
-  resized thumbnail for list views.
+  (`cover.*`, `folder.*`). The app keeps one small copy per cover (JPEG, or PNG
+  if see-through), sized for the largest preview, in
+  `$XDG_CACHE_HOME/custom-music-player/covers/`. Its name comes from the
+  original's path, time and size, so a changed cover gets a new copy. Originals
+  and music folders are never written to for this.
 
 ### 5.3 `scan`
 
@@ -467,7 +470,7 @@ Components:
 
 - Non-modal window with tabs: **Metadata / Details / ReplayGain / Artwork**.
 - Metadata tab: two-column table (`Name | Value`) of editable tags, including
-  the multi-value fields rendered as `A; B` strings and edited as one line.
+  the multi-value fields shown as the raw text in the file, on one line.
 - Artwork tab: show/extract/remove embedded art.
 - Buttons: **Tools / OK / Cancel / Apply**, plus a `Ready.` status bar.
 - **Multi-track editing**: select N tracks → fields that differ show
@@ -512,10 +515,9 @@ Resolved: show **everything** by default (no library filter); tag editor
 **writes back** to files; **gapless/crossfade** are configurable; **playlists**
 (manual + dynamic) are in scope; **light + dark** themes both ship, JSON-based.
 
-Still open:
-1. **Library roots**: native folder picker, or CLI/config first?
-2. **Filter restore**: persist and restore filter state on startup — on by
-   default, or opt-in?
+Provisional choices, made while building T22:
+1. **Library roots**: built as a native folder picker (also in `config.toml`).
+2. **Filter restore**: built as opt-in (off by default) in Preferences.
 
 ---
 

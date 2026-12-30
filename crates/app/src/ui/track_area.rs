@@ -1,0 +1,601 @@
+//! Album-grouped virtualized track table.
+//!
+//! Tracks are flattened into album heading, track and filler rows, then
+//! rendered with GPUI's variable-height virtualized `list` (the data-table
+//! pattern): only the visible rows are built and laid out.
+
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use core::query::TrackRow;
+use gpui::{
+    AnyElement, App, ClickEvent, Div, Entity, InteractiveElement, IntoElement, ListAlignment,
+    ListState, MouseButton, ObjectFit, ParentElement, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window, div, img, list, px, rgb,
+};
+
+use super::RootView;
+use super::art::ArtCache;
+
+use crate::theme::Theme;
+
+/// Column widths: text columns share the spare width by weight, numeric ones
+/// are fixed and right-aligned.
+#[derive(Clone, Copy)]
+enum Column {
+    Text(f32),
+    Number(f32),
+}
+
+const COL_ARTIST: Column = Column::Text(3.0);
+const COL_NUMBER: Column = Column::Number(40.0);
+const COL_TITLE: Column = Column::Text(5.0);
+const COL_ALBUM: Column = Column::Text(3.0);
+const COL_YEAR: Column = Column::Number(52.0);
+const COL_BITRATE: Column = Column::Number(80.0);
+const COL_LENGTH: Column = Column::Number(68.0);
+
+/// Album art size, and the column left of the track rows that holds it.
+const ART_SIZE: f32 = 150.0;
+const ART_INSET: f32 = 9.0;
+const ART_COLUMN: f32 = ART_INSET * 2.0 + ART_SIZE;
+/// Space below the art before the next album.
+const GROUP_GAP: f32 = 10.0;
+
+/// Room right of the last column so the scrollbar does not cover it.
+const SCROLLBAR_GUTTER: f32 = 12.0;
+const SCROLLBAR_WIDTH: f32 = 8.0;
+const SCROLLBAR_MIN_THUMB: f32 = 24.0;
+const LIST_OVERDRAW: f32 = 160.0;
+
+fn format_duration(duration_ms: Option<i64>) -> String {
+    let total_seconds = duration_ms.unwrap_or(0).max(0) / 1000;
+    format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
+}
+
+fn format_bitrate(bitrate: Option<i64>) -> String {
+    match bitrate {
+        Some(kbps) if kbps > 0 => format!("{kbps} kbps"),
+        _ => String::new(),
+    }
+}
+
+/// "album artist / album title" heading shown on each album group header row.
+fn group_heading(album_artists: &str, album_title: &str) -> String {
+    let artists = album_artists.trim();
+    let title = album_title.trim();
+    match (artists.is_empty(), title.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => artists.to_string(),
+        (true, false) => title.to_string(),
+        (false, false) => format!("{artists} / {title}"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum TableRow {
+    /// Album heading.
+    Group {
+        heading: String,
+        /// Index of its first track in the query result.
+        first: usize,
+    },
+    Track {
+        id: i64,
+        art: ArtSource,
+        /// Position within the album group; selects the art slice to draw.
+        group_ix: usize,
+        artist: String,
+        number: String,
+        title: String,
+        album: String,
+        year: String,
+        bitrate: String,
+        length: String,
+    },
+    /// Space after an album whose rows are shorter than its art.
+    Filler { art: ArtSource, track_count: usize },
+}
+
+/// Where an album's cover comes from: any one of its tracks.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ArtSource {
+    pub album_id: i64,
+    pub track_path: SharedString,
+}
+
+impl ArtSource {
+    pub fn of(track: &TrackRow) -> Self {
+        Self {
+            album_id: track.album_id.unwrap_or_default(),
+            track_path: track.path.clone().into(),
+        }
+    }
+}
+
+/// Height the art still needs below `track_count` rows.
+fn filler_height(track_count: usize, row_height: f32) -> f32 {
+    (ART_SIZE + GROUP_GAP - track_count as f32 * row_height).max(0.0)
+}
+
+/// Flattens query rows into album group headers followed by their track rows.
+/// Input is ordered by album, so groups are formed from consecutive rows.
+fn build_rows(tracks: &[TrackRow]) -> Vec<TableRow> {
+    let mut rows = Vec::new();
+    let mut current_group: Option<(Option<i64>, String, String)> = None;
+    let mut group_ix = 0;
+    let mut art: Option<ArtSource> = None;
+
+    for (ix, track) in tracks.iter().enumerate() {
+        let key = (
+            track.album_id,
+            track.album_title.clone(),
+            track.album_artists.clone(),
+        );
+        if current_group.as_ref() != Some(&key) {
+            if let Some(art) = art.take() {
+                rows.push(TableRow::Filler {
+                    art,
+                    track_count: group_ix,
+                });
+            }
+            group_ix = 0;
+            rows.push(TableRow::Group {
+                heading: group_heading(&track.album_artists, &track.album_title),
+                first: ix,
+            });
+            current_group = Some(key);
+        }
+
+        let artist = if track.artists.is_empty() {
+            track.album_artists.clone()
+        } else {
+            track.artists.clone()
+        };
+        let number = track
+            .track_number
+            .map(|n| format!("{n:02}"))
+            .unwrap_or_default();
+        let year = track.year.map(|y| y.to_string()).unwrap_or_default();
+
+        rows.push(TableRow::Track {
+            id: track.id,
+            art: art.get_or_insert_with(|| ArtSource::of(track)).clone(),
+            group_ix,
+            artist,
+            number,
+            title: track.title.clone(),
+            album: track.album_title.clone(),
+            year,
+            bitrate: format_bitrate(track.bitrate),
+            length: format_duration(track.duration_ms),
+        });
+        group_ix += 1;
+    }
+    if let Some(art) = art {
+        rows.push(TableRow::Filler {
+            art,
+            track_count: group_ix,
+        });
+    }
+
+    rows
+}
+
+fn cell(theme: &Theme, text: impl Into<SharedString>, column: Column) -> Div {
+    let cell = div()
+        .flex()
+        .items_center()
+        .h_full()
+        .min_w(px(0.0))
+        .px(px(4.0))
+        .text_size(px(theme.base_font_size));
+    let label = div().min_w(px(0.0)).truncate().child(text.into());
+    match column {
+        Column::Text(weight) => cell.flex_basis(px(0.0)).flex_grow(weight),
+        Column::Number(width) => cell.flex_none().w(px(width)).justify_end(),
+    }
+    .child(label)
+}
+
+fn header_cell(theme: &Theme, text: &'static str, column: Column) -> Div {
+    cell(theme, text, column)
+        .border_l_1()
+        .border_color(rgb(theme.gridline.value()))
+}
+
+/// The part of the album art that starts `offset` px down and falls within
+/// this row. Each row clips its own slice, so the art spans rows while every
+/// row stays independently virtualized.
+fn art_slice(theme: &Theme, cover: Option<Arc<RenderImage>>, offset: f32) -> Div {
+    let slot = div()
+        .relative()
+        .flex_none()
+        .w(px(ART_COLUMN))
+        .h_full()
+        .overflow_hidden();
+    if offset >= ART_SIZE {
+        return slot;
+    }
+    let frame = div()
+        .absolute()
+        .top(px(-offset))
+        .left(px(ART_INSET))
+        .size(px(ART_SIZE));
+    slot.child(match cover {
+        Some(cover) => frame.child(img(cover).size_full().object_fit(ObjectFit::Contain)),
+        None => frame
+            .bg(rgb(theme.chrome_bg.value()))
+            .border_1()
+            .border_color(rgb(theme.gridline.value())),
+    })
+}
+
+/// What the rows need besides their own data.
+#[derive(Clone)]
+pub(super) struct RowContext {
+    pub theme: Theme,
+    pub root: WeakEntity<RootView>,
+    pub art: Entity<ArtCache>,
+    pub selected: Rc<HashSet<i64>>,
+    pub playing: Option<i64>,
+}
+
+fn render_row(
+    ctx: &RowContext,
+    ix: usize,
+    row: &TableRow,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let theme = &ctx.theme;
+    let mut slice = |source: &ArtSource, offset: f32| {
+        let cover = if offset < ART_SIZE {
+            let pixels = (ART_SIZE * window.scale_factor()).ceil() as u32;
+            ctx.art.update(cx, |art, cx| art.get(source, pixels, cx))
+        } else {
+            None
+        };
+        art_slice(theme, cover, offset)
+    };
+    let line = div().flex().flex_row().flex_none().items_center().w_full();
+    match row {
+        TableRow::Group { heading, first } => {
+            let first = *first;
+            let root = ctx.root.clone();
+            line.h(px(theme.row_height))
+                .pl(px(4.0))
+                .pr(px(SCROLLBAR_GUTTER))
+                .gap(px(8.0))
+                .id(("album-heading", ix))
+                .on_click(move |_: &ClickEvent, _, cx: &mut App| {
+                    root.update(cx, |root, cx| root.click_group(first, cx)).ok();
+                })
+                .child(div().min_w(px(0.0)).truncate().child(heading.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(16.0))
+                        .h(px(1.0))
+                        .bg(rgb(theme.text.value()))
+                        .opacity(0.6),
+                )
+                .into_any_element()
+        }
+        TableRow::Track {
+            id,
+            art,
+            group_ix,
+            artist,
+            number,
+            title,
+            album,
+            year,
+            bitrate,
+            length,
+        } => {
+            let id = *id;
+            let root = ctx.root.clone();
+            let menu_root = ctx.root.clone();
+            let mut cells = div()
+                .id(("track-row", ix))
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .text_color(rgb(if ctx.playing == Some(id) {
+                    theme.accent.value()
+                } else {
+                    theme.text.value()
+                }))
+                .on_click(move |event: &ClickEvent, _, cx: &mut App| {
+                    let play = event.click_count() == 2;
+                    root.update(cx, |root, cx| {
+                        root.click_track(id, event.modifiers(), play, cx)
+                    })
+                    .ok();
+                })
+                .on_mouse_down(MouseButton::Right, move |event, _, cx: &mut App| {
+                    menu_root
+                        .update(cx, |root, cx| root.track_menu(id, event.position, cx))
+                        .ok();
+                });
+            cells = if ctx.selected.contains(&id) {
+                cells.bg(rgb(theme.selection.value()))
+            } else {
+                let hover = rgb(theme.hover.value());
+                cells.hover(move |style| style.bg(hover))
+            };
+            let cells = cells
+                .child(cell(theme, artist.clone(), COL_ARTIST))
+                .child(cell(theme, number.clone(), COL_NUMBER))
+                .child(cell(theme, title.clone(), COL_TITLE))
+                .child(cell(theme, album.clone(), COL_ALBUM))
+                .child(cell(theme, year.clone(), COL_YEAR))
+                .child(cell(theme, bitrate.clone(), COL_BITRATE))
+                .child(cell(theme, length.clone(), COL_LENGTH));
+            line.h(px(theme.row_height))
+                .pr(px(SCROLLBAR_GUTTER))
+                .child(slice(art, *group_ix as f32 * theme.row_height))
+                .child(cells)
+                .into_any_element()
+        }
+        TableRow::Filler { art, track_count } => line
+            .h(px(filler_height(*track_count, theme.row_height)))
+            .child(slice(art, *track_count as f32 * theme.row_height))
+            .into_any_element(),
+    }
+}
+
+/// Persistent state for the grouped track table: the flattened row model and
+/// the virtualized list's scroll/measurement state.
+pub struct TrackTable {
+    rows: Rc<Vec<TableRow>>,
+    list_state: ListState,
+}
+
+impl TrackTable {
+    pub fn new() -> Self {
+        Self {
+            rows: Rc::new(Vec::new()),
+            list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
+        }
+    }
+
+    /// Rebuilds the grouped row model and resets the virtualized list.
+    pub fn set_tracks(&mut self, tracks: &[TrackRow]) {
+        self.rows = Rc::new(build_rows(tracks));
+        self.list_state.reset(self.rows.len());
+    }
+
+    fn scrollbar(&self, theme: &Theme) -> Option<Div> {
+        let viewport_height = self.list_state.viewport_bounds().size.height;
+        let max_offset = self.list_state.max_offset_for_scrollbar().y;
+        if viewport_height <= px(0.0) || max_offset <= px(0.0) {
+            return None;
+        }
+
+        let current_offset =
+            (-self.list_state.scroll_px_offset_for_scrollbar().y).clamp(px(0.0), max_offset);
+        let fraction = current_offset / max_offset;
+        let total_height = viewport_height + max_offset;
+        let thumb_height = (viewport_height * (viewport_height / total_height))
+            .max(px(SCROLLBAR_MIN_THUMB))
+            .min(viewport_height);
+        let thumb_top = (viewport_height - thumb_height) * fraction;
+
+        Some(
+            div()
+                .absolute()
+                .top(thumb_top)
+                .right(px(2.0))
+                .w(px(SCROLLBAR_WIDTH))
+                .h(thumb_height)
+                .bg(rgb(theme.gridline.value())),
+        )
+    }
+
+    pub fn render(&self, ctx: RowContext, empty: &'static str) -> impl IntoElement {
+        let theme = &ctx.theme.clone();
+        let header = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .h(px(theme.row_height + 2.0))
+            .w_full()
+            .bg(rgb(theme.chrome_bg.value()))
+            .border_b_1()
+            .border_color(rgb(theme.gridline.value()))
+            .text_color(rgb(theme.text.value()))
+            .text_size(px(theme.base_font_size))
+            .pr(px(SCROLLBAR_GUTTER))
+            .child(div().flex_none().w(px(ART_COLUMN)))
+            .child(header_cell(theme, "Artist", COL_ARTIST))
+            .child(header_cell(theme, "#", COL_NUMBER))
+            .child(header_cell(theme, "Title", COL_TITLE))
+            .child(header_cell(theme, "Album", COL_ALBUM))
+            .child(header_cell(theme, "Year", COL_YEAR))
+            .child(header_cell(theme, "Bit rate", COL_BITRATE))
+            .child(header_cell(theme, "Length", COL_LENGTH));
+
+        let body = if self.rows.is_empty() {
+            div()
+                .flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .items_center()
+                .justify_center()
+                .text_color(rgb(theme.text.value()))
+                .text_size(px(theme.base_font_size))
+                .opacity(0.55)
+                .child(empty)
+        } else {
+            let rows = self.rows.clone();
+            let mut body = div()
+                .relative()
+                .flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(
+                    list(self.list_state.clone(), move |ix, window, cx| {
+                        match rows.get(ix) {
+                            Some(row) => render_row(&ctx, ix, row, window, cx),
+                            None => div().into_any_element(),
+                        }
+                    })
+                    .size_full(),
+                );
+            if let Some(bar) = self.scrollbar(theme) {
+                body = body.child(bar);
+            }
+            body
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(rgb(theme.list_bg.value()))
+            .child(header)
+            .child(body)
+    }
+}
+
+impl Default for TrackTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(
+        id: i64,
+        album_id: i64,
+        album: &str,
+        artists: &str,
+        track_number: Option<i32>,
+    ) -> TrackRow {
+        TrackRow {
+            id,
+            path: String::new(),
+            dir: String::new(),
+            filename: String::new(),
+            album_id: Some(album_id),
+            title: format!("Title {id}"),
+            track_number,
+            total_tracks: None,
+            disc_number: None,
+            total_discs: None,
+            year: Some(2024),
+            genre: None,
+            composer: None,
+            performer: None,
+            comment: None,
+            bitrate: Some(1000),
+            sample_rate: None,
+            channels: None,
+            duration_ms: Some(65_000),
+            codec: None,
+            song_gain_db: None,
+            mtime_ms: None,
+            size_bytes: None,
+            missing: false,
+            added_at: 0,
+            updated_at: 0,
+            album_title: album.to_string(),
+            album_artists: "Album Artist".to_string(),
+            artists: artists.to_string(),
+            gain_db: 0.0,
+        }
+    }
+
+    #[test]
+    fn groups_tracks_by_album_with_header_rows() {
+        let tracks = vec![
+            sample_track(1, 10, "Album A", "Artist A", Some(1)),
+            sample_track(2, 10, "Album A", "Artist A", Some(2)),
+            sample_track(3, 11, "Album B", "Artist B", Some(1)),
+        ];
+        let rows = build_rows(&tracks);
+        assert_eq!(rows.len(), 7);
+        assert!(
+            matches!(&rows[0], TableRow::Group { heading, .. } if heading == "Album Artist / Album A")
+        );
+        assert!(matches!(&rows[1], TableRow::Track { number, .. } if number == "01"));
+        assert!(matches!(&rows[2], TableRow::Track { number, .. } if number == "02"));
+        assert!(matches!(&rows[3], TableRow::Filler { track_count: 2, .. }));
+        assert!(
+            matches!(&rows[4], TableRow::Group { heading, .. } if heading == "Album Artist / Album B")
+        );
+        // The art slice restarts with each album.
+        assert!(matches!(&rows[5], TableRow::Track { group_ix: 0, .. }));
+        assert!(matches!(&rows[6], TableRow::Filler { track_count: 1, .. }));
+    }
+
+    #[test]
+    fn track_rows_carry_the_seven_columns() {
+        let tracks = vec![sample_track(1, 10, "Album A", "Artist A", Some(3))];
+        let rows = build_rows(&tracks);
+        let TableRow::Track {
+            artist,
+            number,
+            title,
+            album,
+            year,
+            bitrate,
+            length,
+            ..
+        } = &rows[1]
+        else {
+            panic!("expected track row");
+        };
+        assert_eq!(artist, "Artist A");
+        assert_eq!(number, "03");
+        assert_eq!(title, "Title 1");
+        assert_eq!(album, "Album A");
+        assert_eq!(year, "2024");
+        assert_eq!(bitrate, "1000 kbps");
+        assert_eq!(length, "1:05");
+    }
+
+    #[test]
+    fn filler_only_makes_room_for_the_art() {
+        assert_eq!(filler_height(1, 22.0), ART_SIZE + GROUP_GAP - 22.0);
+        assert_eq!(filler_height(20, 22.0), 0.0);
+    }
+
+    #[test]
+    fn artist_falls_back_to_album_artists() {
+        let tracks = vec![sample_track(1, 10, "Album A", "", Some(1))];
+        let rows = build_rows(&tracks);
+        assert!(matches!(&rows[1], TableRow::Track { artist, .. } if artist == "Album Artist"));
+    }
+
+    #[test]
+    fn formats_duration_and_bitrate() {
+        assert_eq!(format_duration(None), "0:00");
+        assert_eq!(format_duration(Some(0)), "0:00");
+        assert_eq!(format_duration(Some(65_000)), "1:05");
+        assert_eq!(format_duration(Some(3_600_000)), "60:00");
+        assert_eq!(format_bitrate(Some(1411)), "1411 kbps");
+        assert_eq!(format_bitrate(Some(0)), "");
+        assert_eq!(format_bitrate(None), "");
+    }
+
+    #[test]
+    fn group_heading_joins_album_artist_and_title() {
+        assert_eq!(group_heading("A; B", "Title"), "A; B / Title");
+        assert_eq!(group_heading("", "Title"), "Title");
+        assert_eq!(group_heading("A", " "), "A");
+        assert_eq!(group_heading("", ""), "");
+    }
+}
