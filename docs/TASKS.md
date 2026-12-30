@@ -317,6 +317,10 @@ Known differences from foobar: no spectrum display or output device list, and
   no music folders set, the app hides leftover tracks at startup.
 - **Taskbar icon**: `install.sh` tells KDE to look for new icon folders and also
   installs PNG sizes.
+- **Queue after a restart**: play order, current track and open playlist are in
+  `state.json`. The track always starts paused at 0:00. If the table shows
+  something else than the old queue, that queue goes on until the view changes
+  or a track is played from the table.
 
 ### Out of scope for now
 Decided by the user on 2026-12-30:

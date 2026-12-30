@@ -512,6 +512,7 @@ $XDG_CONFIG_HOME/custom-music-player/config.toml   # library roots, UI prefs,
                                                    # gapless setting
 $XDG_CONFIG_HOME/custom-music-player/themes/*.json # themes (light, dark, custom)
 $XDG_DATA_HOME/custom-music-player/library.db      # SQLite (WAL + -shm/-wal)
+$XDG_DATA_HOME/custom-music-player/state.json      # volume, modes, filter, queue
 $XDG_CACHE_HOME/custom-music-player/covers/        # extracted + thumbnail art
 ```
 

@@ -317,7 +317,7 @@ impl Render for Settings {
                 labelled_check(
                     &theme,
                     "restore-filter",
-                    "Start with the filter that was active last time",
+                    "Start with the filter or playlist that was active last time",
                     config.restore_filter.into(),
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

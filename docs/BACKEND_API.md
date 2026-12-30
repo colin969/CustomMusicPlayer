@@ -179,6 +179,10 @@ pub fn sine_wave_wav(sample_rate: u32, freq: f32, seconds: f32) -> Vec<u8>;
 
 ## Player (transport logic) — `core::player`
 
+`queue()` and `current()` are saved; `restore(pool, order, current)` brings them
+back paused, without opening the audio device. `update_pool` is for library
+changes and keeps a shuffled order; `set_pool` is for a new view.
+
 Use this from the UI rather than `Engine` directly. It owns the queue, gapless
 preloading, shuffle/repeat, volume, and skipping of unplayable files.
 

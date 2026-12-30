@@ -48,6 +48,11 @@ impl PlaybackQueue {
             .unwrap_or(0);
     }
 
+    /// The track ids in play order.
+    pub fn order(&self) -> &[i64] {
+        &self.order
+    }
+
     pub fn repeat(&self) -> RepeatMode {
         self.repeat
     }

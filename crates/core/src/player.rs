@@ -1,6 +1,7 @@
 //! Transport logic: connects the queue (what plays next) to an audio output.
 //! Has no UI and can run on a fake [`Output`], so it is testable in silence.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
@@ -79,6 +80,8 @@ pub struct Player {
     /// next track is the queue's first rather than its second.
     detached: bool,
     state: PlaybackState,
+    /// Where `current` starts once there is an output, after a restart.
+    start_at: Duration,
     shuffle: bool,
     gapless: bool,
     volume: f32,
@@ -97,6 +100,7 @@ impl Player {
             preloaded: None,
             detached: false,
             state: PlaybackState::Stopped,
+            start_at: Duration::ZERO,
             shuffle: false,
             gapless: true,
             volume: 1.0,
@@ -133,6 +137,7 @@ impl Player {
     pub fn elapsed(&self) -> Duration {
         match (&self.output, self.state) {
             (Some(output), PlaybackState::Playing | PlaybackState::Paused) => output.elapsed(),
+            (None, PlaybackState::Paused) => self.start_at,
             _ => Duration::ZERO,
         }
     }
@@ -152,6 +157,68 @@ impl Player {
         }
         self.pool = pool;
         self.rebuild_queue();
+    }
+
+    /// Like [`Self::set_pool`], for the same view after the library changed: a
+    /// shuffled order stays, and new tracks are mixed in after the cursor.
+    pub fn update_pool(&mut self, pool: Rc<Vec<TrackRow>>) {
+        if !self.shuffle {
+            return self.set_pool(pool);
+        }
+        let old = self.queue.clone();
+        self.set_pool(pool);
+        let ids: HashSet<i64> = self.pool.iter().map(|track| track.id).collect();
+        let known: HashSet<i64> = old.order().iter().copied().collect();
+        let cursor = old.cursor().unwrap_or(0);
+        let kept = |id: &&i64| ids.contains(id);
+        let before = old.order().iter().take(cursor).filter(kept).count();
+        let mut order: Vec<i64> = old.order().iter().filter(kept).copied().collect();
+        let at_cursor = old.current().filter(|id| ids.contains(id));
+        let first = before + usize::from(at_cursor.is_some());
+        for track in self.pool.iter().filter(|track| !known.contains(&track.id)) {
+            let ix = first + self.rng.below(order.len() - first + 1);
+            order.insert(ix, track.id);
+        }
+        let next = order.get(before).copied();
+        self.set_order(order);
+        if let Some(id) = next {
+            self.queue.select(id);
+        }
+        // With a preloaded track the cursor is already on that one.
+        self.detached = match (&self.current, &self.preloaded) {
+            (Some(current), None) => self.queue.current() != Some(current.id),
+            _ => false,
+        };
+    }
+
+    fn set_order(&mut self, order: Vec<i64>) {
+        let repeat = self.queue.repeat();
+        self.queue = PlaybackQueue::new(order);
+        self.queue.set_repeat(repeat);
+    }
+
+    /// The play order, empty when stopped.
+    pub fn queue(&self) -> &[i64] {
+        match self.state {
+            PlaybackState::Stopped => &[],
+            _ => self.queue.order(),
+        }
+    }
+
+    /// Goes back to where an earlier run was: `current` is paused at its start.
+    /// The audio device is only opened when it plays.
+    pub fn restore(&mut self, pool: Rc<Vec<TrackRow>>, order: Vec<i64>, current: TrackRow) {
+        self.stop();
+        self.pool = pool;
+        self.set_order(order);
+        self.detached = !self.queue.select(current.id);
+        self.current = Some(current);
+        self.state = PlaybackState::Paused;
+    }
+
+    /// The tracks playback draws from.
+    pub fn pool(&self) -> &[TrackRow] {
+        &self.pool
     }
 
     pub fn set_shuffle(&mut self, shuffle: bool) {
@@ -205,6 +272,12 @@ impl Player {
                 if let Some(output) = &self.output {
                     output.resume();
                     self.state = PlaybackState::Playing;
+                } else if let Some(track) = self.current.clone() {
+                    let (id, position) = (track.id, self.start_at);
+                    self.start_or_skip(track);
+                    if !position.is_zero() && self.current.as_ref().is_some_and(|t| t.id == id) {
+                        self.seek(position);
+                    }
                 }
             }
             PlaybackState::Stopped => {
@@ -238,6 +311,7 @@ impl Player {
         }
         self.preloaded = None;
         self.current = None;
+        self.start_at = Duration::ZERO;
         self.state = PlaybackState::Stopped;
     }
 
@@ -247,6 +321,8 @@ impl Player {
         }
         if let Some(output) = &self.output {
             output.seek(position);
+        } else {
+            self.start_at = position;
         }
     }
 
@@ -396,6 +472,7 @@ impl Player {
         self.preloaded = None;
         output.play_now(Path::new(&track.path), track.gain_db)?;
         self.current = Some(track);
+        self.start_at = Duration::ZERO;
         self.state = PlaybackState::Playing;
         Ok(())
     }
@@ -433,9 +510,7 @@ impl Player {
                 ids.swap(0, ix);
             }
         }
-        let repeat = self.queue.repeat();
-        self.queue = PlaybackQueue::new(ids);
-        self.queue.set_repeat(repeat);
+        self.set_order(ids);
         self.detached = current.is_some_and(|id| !self.queue.select(id));
     }
 }
@@ -557,6 +632,56 @@ mod tests {
         assert!(player.take_error().unwrap().contains("disconnected"));
         player.next();
         assert_eq!(now(&player), Some("b"));
+    }
+
+    #[test]
+    fn a_restored_track_waits_at_its_start_and_the_order_goes_on() {
+        let (mut p, out) = player(&["a", "b", "c", "d"]);
+        p.set_shuffle(true);
+        let pool = tracks(&["a", "b", "c", "d"]);
+        let order: Vec<i64> = ["c", "a", "d", "b"].map(id).to_vec();
+        p.restore(pool.clone(), order.clone(), pool[0].clone());
+        assert_eq!((now(&p), p.state()), (Some("a"), PlaybackState::Paused));
+        assert_eq!(p.elapsed(), Duration::ZERO);
+        assert!(out.files().is_empty(), "nothing is loaded yet");
+        assert_eq!(p.queue(), order);
+
+        // Seeking before the first play counts.
+        p.seek(Duration::from_secs(20));
+        assert_eq!(p.elapsed(), Duration::from_secs(20));
+        p.toggle(None);
+        assert_eq!((now(&p), p.state()), (Some("a"), PlaybackState::Playing));
+        assert_eq!(p.elapsed(), Duration::from_secs(20));
+        p.next();
+        assert_eq!((now(&p), p.elapsed()), (Some("d"), Duration::ZERO));
+        p.next();
+        assert_eq!(now(&p), Some("b"));
+        p.next();
+        assert_eq!(p.state(), PlaybackState::Stopped);
+        assert!(p.queue().is_empty());
+    }
+
+    #[test]
+    fn a_shuffled_order_survives_library_changes() {
+        let (mut p, _) = player(&["a", "b", "c", "d"]);
+        p.set_shuffle(true);
+        let pool = tracks(&["a", "b", "c", "d"]);
+        let order: Vec<i64> = ["c", "a", "d", "b"].map(id).to_vec();
+        p.restore(pool.clone(), order.clone(), pool[0].clone());
+        p.update_pool(pool);
+        assert_eq!(p.queue(), order);
+        // New ones come later, removed ones go.
+        p.update_pool(tracks(&["a", "b", "c", "e", "f"]));
+        let queue = p.queue().to_vec();
+        assert_eq!(queue[..2], [id("c"), id("a")]);
+        let rest: HashSet<i64> = queue[2..].iter().copied().collect();
+        assert_eq!(rest, ["b", "e", "f"].map(id).into());
+        // The current one is gone: it plays on and the rest follows.
+        let after = queue[2];
+        p.update_pool(tracks(&["b", "c", "e", "f"]));
+        assert_eq!(now(&p), Some("a"));
+        p.next();
+        assert_eq!(p.current().unwrap().id, after);
     }
 
     #[test]

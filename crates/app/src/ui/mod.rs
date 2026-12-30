@@ -5,7 +5,7 @@
 //! modules (`menubar`, `transport`, `sidebar`, `track_area`, `status_bar`) render the
 //! components of the shell from the theme's tokens.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use core::config::{Config, SavedState};
 use core::db::Db;
 use core::db::dao::libraries;
-use core::edit::Step;
+use core::edit::{self, Step};
 use core::engine::PlaybackState;
 use core::player::{OpenOutput, Player};
 use core::playlists::{self, Playlist, PlaylistKind};
@@ -189,6 +189,8 @@ pub struct RootView {
     /// Scan again when the running scan ends, because the folders changed.
     scan_again: bool,
     player: Player,
+    /// Playback still draws from the queue of the last run, not from the view.
+    old_queue: bool,
     art: Entity<ArtCache>,
     focus: FocusHandle,
     seek_bounds: SliderBounds,
@@ -257,7 +259,7 @@ impl RootView {
             redo_steps: Vec::new(),
             undoing: false,
             playlists: Vec::new(),
-            open_playlist: None,
+            open_playlist: config.restore_filter.then_some(state.playlist).flatten(),
             renaming: None,
             popup: None,
             config,
@@ -267,6 +269,7 @@ impl RootView {
             scanning: None,
             scan_again: false,
             player,
+            old_queue: false,
             art,
             focus,
             seek_bounds: SliderBounds::default(),
@@ -277,7 +280,17 @@ impl RootView {
             status: "Ready".into(),
             open_menu: None,
         };
+        view.load_playlists();
+        let open = view.open_playlist;
+        if !view
+            .playlists
+            .iter()
+            .any(|playlist| Some(playlist.id) == open)
+        {
+            view.open_playlist = None;
+        }
         view.refresh_library();
+        view.restore_queue();
         view.start_ticking(cx);
         if !view.config.library_roots.is_empty() {
             view.scan(cx);
@@ -286,6 +299,88 @@ impl RootView {
             view.status = notice.into();
         }
         view
+    }
+
+    /// Continues with the queue of the last run, paused at its current track.
+    fn restore_queue(&mut self) {
+        let Some(current) = self.saved.current else {
+            return;
+        };
+        let queue = self.saved.queue.clone();
+        let (current, tracks) = match (
+            query::tracks_by_ids(&self.db, &[current]),
+            query::tracks_by_ids(&self.db, &queue),
+        ) {
+            (Ok(mut current), Ok(tracks)) => (current.pop(), tracks),
+            (Err(err), _) | (_, Err(err)) => {
+                self.status = format!("Query failed: {err}").into();
+                return;
+            }
+        };
+        // Deleted since.
+        let Some(current) = current else { return };
+        let left: HashSet<i64> = tracks.iter().map(|track| track.id).collect();
+        let shown: HashSet<i64> = self.tracks.iter().map(|track| track.id).collect();
+        self.old_queue = left != shown;
+        let mut pool = if self.old_queue {
+            Rc::new(tracks)
+        } else {
+            self.tracks.clone()
+        };
+        let order: Vec<i64> = if self.player.shuffle() {
+            queue.into_iter().filter(|id| left.contains(id)).collect()
+        } else {
+            if self.old_queue {
+                sort_like(Rc::<Vec<_>>::make_mut(&mut pool), &queue);
+            }
+            pool.iter().map(|track| track.id).collect()
+        };
+        self.player.restore(pool, order, current);
+    }
+
+    /// Gives the player what the table shows, or with `same_view` updates what
+    /// it has.
+    fn refresh_pool(&mut self, same_view: bool) {
+        if !same_view {
+            self.old_queue = false;
+            self.player.set_pool(self.tracks.clone());
+        } else if self.old_queue {
+            let ids: Vec<i64> = self.player.pool().iter().map(|track| track.id).collect();
+            match query::tracks_by_ids(&self.db, &ids) {
+                Ok(mut tracks) => {
+                    sort_like(&mut tracks, &ids);
+                    self.player.update_pool(Rc::new(tracks));
+                }
+                Err(err) => self.status = format!("Query failed: {err}").into(),
+            }
+        } else {
+            self.player.update_pool(self.tracks.clone());
+        }
+    }
+
+    /// From now on playback follows the table.
+    fn leave_old_queue(&mut self) {
+        if std::mem::take(&mut self.old_queue) {
+            self.player.set_pool(self.tracks.clone());
+        }
+    }
+
+    fn play_track(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.leave_old_queue();
+        self.control(|player| player.play_track(id), cx);
+    }
+
+    /// Play or play/pause button.
+    fn play_button(
+        &mut self,
+        command: impl FnOnce(&mut Player, Option<i64>),
+        cx: &mut Context<Self>,
+    ) {
+        if self.player.state() == PlaybackState::Stopped {
+            self.leave_old_queue();
+        }
+        let selected = self.anchor;
+        self.control(|player| command(player, selected), cx);
     }
 
     /// Scans the music folders in the background.
@@ -506,6 +601,9 @@ impl RootView {
             shuffle: self.player.shuffle(),
             repeat: self.player.repeat(),
             filter: self.filter.clone(),
+            playlist: self.open_playlist,
+            current: self.player.current().map(|track| track.id),
+            queue: self.player.queue().to_vec(),
         };
         if self.drag.is_none() && state != self.saved {
             self.saved = state.clone();
@@ -552,14 +650,10 @@ impl RootView {
             self.anchor = Some(id);
             self.lead = Some(id);
         }
-        self.control(
-            |player| {
-                if play {
-                    player.play_track(id)
-                }
-            },
-            cx,
-        );
+        if play {
+            self.play_track(id, cx);
+        }
+        cx.notify();
     }
 
     /// Selects the album whose heading is above track number `first`.
@@ -674,7 +768,7 @@ impl RootView {
         let db = self.db.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { core::edit::undo(&db, &step) });
+            .spawn(async move { edit::undo(&db, &step) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |view, cx| {
@@ -803,7 +897,7 @@ impl RootView {
         cx.notify();
         let result = match choice {
             Choice::PlayTrack(id) => {
-                self.control(|player| player.play_track(id), cx);
+                self.play_track(id, cx);
                 Ok(())
             }
             Choice::EditTags => {
@@ -1034,10 +1128,10 @@ impl RootView {
         self.anchor = self.anchor.filter(|id| shown.contains(id));
         self.lead = self.lead.filter(|id| shown.contains(id));
         let showing = Some((self.open_playlist, self.filter.clone()));
-        self.track_table
-            .set_tracks(&self.tracks, showing == self.shown);
+        let same_view = showing == self.shown;
+        self.track_table.set_tracks(&self.tracks, same_view);
         self.shown = showing;
-        self.player.set_pool(self.tracks.clone());
+        self.refresh_pool(same_view);
         let total = self.tracks.iter().filter_map(|track| track.duration_ms);
         self.total = Duration::from_millis(total.map(|ms| ms.max(0) as u64).sum());
     }
@@ -1151,171 +1245,170 @@ impl Render for RootView {
             "No tracks to show"
         };
 
-        let mut root = div()
-            .size_full()
-            .relative()
-            .flex()
-            .flex_col()
-            .bg(rgb(theme.chrome_bg.value()))
-            .text_color(rgb(theme.text.value()))
-            .font_family(FONT_FAMILY)
-            .text_size(px(theme.base_font_size))
-            .key_context("Player")
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|view, _: &menu::AddFolder, _, cx| view.pick_folder(cx)))
-            .on_action(cx.listener(|view, _: &menu::RescanLibrary, _, cx| {
-                if view.config.library_roots.is_empty() {
-                    view.status = "Add a music folder first".into();
-                    cx.notify();
-                } else {
-                    view.scan(cx);
-                }
-            }))
-            .on_action(cx.listener(|view, _: &menu::EditTags, _, cx| view.edit_tags(cx)))
-            .on_action(cx.listener(|view, _: &menu::Undo, _, cx| view.undo(false, cx)))
-            .on_action(cx.listener(|view, _: &menu::Redo, _, cx| view.undo(true, cx)))
-            .on_action(cx.listener(|_, _: &menu::About, _, cx| cx.defer(about::open)))
-            .on_action(cx.listener(|view, _: &keys::Dismiss, window, cx| {
-                cx.stop_active_drag(window);
-                view.open_menu = None;
-                view.popup = None;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|view, _: &keys::PlaySelected, _, cx| {
-                if let Some(id) = view.lead {
-                    view.control(|player| player.play_track(id), cx)
-                }
-            }))
-            .on_action(cx.listener(|view, _: &keys::RemoveSelected, _, cx| {
-                if let Err(err) = view.remove_selected() {
-                    view.status = format!("{err:#}").into();
-                }
-                view.refresh_playlists();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|view, _: &keys::Up, _, cx| {
-                view.move_selection(|ix, _| ix.saturating_sub(1), false, cx)
-            }))
-            .on_action(cx.listener(|view, _: &keys::ExtendUp, _, cx| {
-                view.move_selection(|ix, _| ix.saturating_sub(1), true, cx)
-            }))
-            .on_action(cx.listener(|view, _: &keys::Down, _, cx| {
-                view.move_selection(|ix, _| ix + 1, false, cx)
-            }))
-            .on_action(cx.listener(|view, _: &keys::ExtendDown, _, cx| {
-                view.move_selection(|ix, _| ix + 1, true, cx)
-            }))
-            .on_action(cx.listener(|view, _: &keys::PageUp, _, cx| {
-                let page = view.track_table.page();
-                view.move_selection(move |ix, _| ix.saturating_sub(page), false, cx)
-            }))
-            .on_action(cx.listener(|view, _: &keys::ExtendPageUp, _, cx| {
-                let page = view.track_table.page();
-                view.move_selection(move |ix, _| ix.saturating_sub(page), true, cx)
-            }))
-            .on_action(cx.listener(|view, _: &keys::PageDown, _, cx| {
-                let page = view.track_table.page();
-                view.move_selection(move |ix, _| ix + page, false, cx)
-            }))
-            .on_action(cx.listener(|view, _: &keys::ExtendPageDown, _, cx| {
-                let page = view.track_table.page();
-                view.move_selection(move |ix, _| ix + page, true, cx)
-            }))
-            .on_action(
-                cx.listener(|view, _: &keys::First, _, cx| {
-                    view.move_selection(|_, _| 0, false, cx)
-                }),
-            )
-            .on_action(cx.listener(|view, _: &keys::ExtendFirst, _, cx| {
-                view.move_selection(|_, _| 0, true, cx)
-            }))
-            .on_action(cx.listener(|view, _: &keys::Last, _, cx| {
-                view.move_selection(|_, last| last, false, cx)
-            }))
-            .on_action(cx.listener(|view, _: &keys::ExtendLast, _, cx| {
-                view.move_selection(|_, last| last, true, cx)
-            }))
-            .on_action(cx.listener(|view, _: &menu::SelectAll, _, cx| view.select_all(cx)))
-            .on_action(cx.listener(|_, _: &menu::Preferences, _, cx| open_settings(cx)))
-            .on_action(cx.listener(|_, _: &menu::ManageLibraries, _, cx| open_settings(cx)))
-            .on_action(cx.listener(|view, _: &menu::ToggleTheme, _, cx| {
-                let other = if view.config.theme == "dark" {
-                    "light"
-                } else {
-                    "dark"
-                };
-                view.set_theme(other, cx)
-            }))
-            .on_action(cx.listener(|view, _: &menu::ToggleSidebar, _, cx| {
-                view.sidebar_hidden = !view.sidebar_hidden;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|view, _: &menu::PlayPause, _, cx| {
-                let selected = view.anchor;
-                view.control(|player| player.toggle(selected), cx)
-            }))
-            .on_action(cx.listener(|view, _: &menu::Play, _, cx| {
-                let selected = view.anchor;
-                view.control(|player| player.play(selected), cx)
-            }))
-            .on_action(cx.listener(|view, _: &menu::Pause, _, cx| {
-                // Like the hardware button: a second press resumes.
-                if view.player.state() != PlaybackState::Stopped {
-                    view.control(|player| player.toggle(None), cx)
-                }
-            }))
-            .on_action(cx.listener(|view, _: &menu::Stop, _, cx| view.control(Player::stop, cx)))
-            .on_action(
-                cx.listener(|view, _: &menu::NextTrack, _, cx| view.control(Player::next, cx)),
-            )
-            .on_action(cx.listener(|view, _: &menu::PreviousTrack, _, cx| {
-                view.control(Player::previous, cx)
-            }))
-            .on_action(cx.listener(|view, _: &menu::ToggleShuffle, _, cx| {
-                view.control(|player| player.set_shuffle(!player.shuffle()), cx)
-            }))
-            .on_action(cx.listener(|view, _: &menu::CycleRepeat, _, cx| {
-                view.control(
-                    |player| {
-                        player.set_repeat(match player.repeat() {
-                            RepeatMode::Off => RepeatMode::All,
-                            RepeatMode::All => RepeatMode::One,
-                            RepeatMode::One => RepeatMode::Off,
-                        })
-                    },
-                    cx,
-                )
-            }))
-            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
-                if let Some((kind, _)) = view.drag {
-                    if event.dragging() {
-                        view.drag_slider(kind, event.position.x, cx);
+        let mut root =
+            div()
+                .size_full()
+                .relative()
+                .flex()
+                .flex_col()
+                .bg(rgb(theme.chrome_bg.value()))
+                .text_color(rgb(theme.text.value()))
+                .font_family(FONT_FAMILY)
+                .text_size(px(theme.base_font_size))
+                .key_context("Player")
+                .track_focus(&self.focus)
+                .on_action(cx.listener(|view, _: &menu::AddFolder, _, cx| view.pick_folder(cx)))
+                .on_action(cx.listener(|view, _: &menu::RescanLibrary, _, cx| {
+                    if view.config.library_roots.is_empty() {
+                        view.status = "Add a music folder first".into();
+                        cx.notify();
                     } else {
-                        // Released outside the window.
-                        view.end_drag(cx);
+                        view.scan(cx);
                     }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|view, _: &MouseUpEvent, _, cx| {
-                    if view.drag.is_some() {
-                        view.end_drag(cx);
+                }))
+                .on_action(cx.listener(|view, _: &menu::EditTags, _, cx| view.edit_tags(cx)))
+                .on_action(cx.listener(|view, _: &menu::Undo, _, cx| view.undo(false, cx)))
+                .on_action(cx.listener(|view, _: &menu::Redo, _, cx| view.undo(true, cx)))
+                .on_action(cx.listener(|_, _: &menu::About, _, cx| cx.defer(about::open)))
+                .on_action(cx.listener(|view, _: &keys::Dismiss, window, cx| {
+                    cx.stop_active_drag(window);
+                    view.open_menu = None;
+                    view.popup = None;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|view, _: &keys::PlaySelected, _, cx| {
+                    if let Some(id) = view.lead {
+                        view.play_track(id, cx)
                     }
-                }),
-            )
-            .child(menubar::render(&theme, self.open_menu, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .children(sidebar)
-                    .child(self.track_table.render(rows, empty)),
-            )
-            .child(transport::render(&theme, &transport, &self.seek_bounds, cx))
-            .child(status_bar::render(&theme, status, &self.volume_bounds, cx));
+                }))
+                .on_action(cx.listener(|view, _: &keys::RemoveSelected, _, cx| {
+                    if let Err(err) = view.remove_selected() {
+                        view.status = format!("{err:#}").into();
+                    }
+                    view.refresh_playlists();
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|view, _: &keys::Up, _, cx| {
+                    view.move_selection(|ix, _| ix.saturating_sub(1), false, cx)
+                }))
+                .on_action(cx.listener(|view, _: &keys::ExtendUp, _, cx| {
+                    view.move_selection(|ix, _| ix.saturating_sub(1), true, cx)
+                }))
+                .on_action(cx.listener(|view, _: &keys::Down, _, cx| {
+                    view.move_selection(|ix, _| ix + 1, false, cx)
+                }))
+                .on_action(cx.listener(|view, _: &keys::ExtendDown, _, cx| {
+                    view.move_selection(|ix, _| ix + 1, true, cx)
+                }))
+                .on_action(cx.listener(|view, _: &keys::PageUp, _, cx| {
+                    let page = view.track_table.page();
+                    view.move_selection(move |ix, _| ix.saturating_sub(page), false, cx)
+                }))
+                .on_action(cx.listener(|view, _: &keys::ExtendPageUp, _, cx| {
+                    let page = view.track_table.page();
+                    view.move_selection(move |ix, _| ix.saturating_sub(page), true, cx)
+                }))
+                .on_action(cx.listener(|view, _: &keys::PageDown, _, cx| {
+                    let page = view.track_table.page();
+                    view.move_selection(move |ix, _| ix + page, false, cx)
+                }))
+                .on_action(cx.listener(|view, _: &keys::ExtendPageDown, _, cx| {
+                    let page = view.track_table.page();
+                    view.move_selection(move |ix, _| ix + page, true, cx)
+                }))
+                .on_action(cx.listener(|view, _: &keys::First, _, cx| {
+                    view.move_selection(|_, _| 0, false, cx)
+                }))
+                .on_action(cx.listener(|view, _: &keys::ExtendFirst, _, cx| {
+                    view.move_selection(|_, _| 0, true, cx)
+                }))
+                .on_action(cx.listener(|view, _: &keys::Last, _, cx| {
+                    view.move_selection(|_, last| last, false, cx)
+                }))
+                .on_action(cx.listener(|view, _: &keys::ExtendLast, _, cx| {
+                    view.move_selection(|_, last| last, true, cx)
+                }))
+                .on_action(cx.listener(|view, _: &menu::SelectAll, _, cx| view.select_all(cx)))
+                .on_action(cx.listener(|_, _: &menu::Preferences, _, cx| open_settings(cx)))
+                .on_action(cx.listener(|_, _: &menu::ManageLibraries, _, cx| open_settings(cx)))
+                .on_action(cx.listener(|view, _: &menu::ToggleTheme, _, cx| {
+                    let other = if view.config.theme == "dark" {
+                        "light"
+                    } else {
+                        "dark"
+                    };
+                    view.set_theme(other, cx)
+                }))
+                .on_action(cx.listener(|view, _: &menu::ToggleSidebar, _, cx| {
+                    view.sidebar_hidden = !view.sidebar_hidden;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|view, _: &menu::PlayPause, _, cx| {
+                    view.play_button(Player::toggle, cx)
+                }))
+                .on_action(
+                    cx.listener(|view, _: &menu::Play, _, cx| view.play_button(Player::play, cx)),
+                )
+                .on_action(cx.listener(|view, _: &menu::Pause, _, cx| {
+                    // Like the hardware button: a second press resumes.
+                    if view.player.state() != PlaybackState::Stopped {
+                        view.control(|player| player.toggle(None), cx)
+                    }
+                }))
+                .on_action(
+                    cx.listener(|view, _: &menu::Stop, _, cx| view.control(Player::stop, cx)),
+                )
+                .on_action(
+                    cx.listener(|view, _: &menu::NextTrack, _, cx| view.control(Player::next, cx)),
+                )
+                .on_action(cx.listener(|view, _: &menu::PreviousTrack, _, cx| {
+                    view.control(Player::previous, cx)
+                }))
+                .on_action(cx.listener(|view, _: &menu::ToggleShuffle, _, cx| {
+                    view.control(|player| player.set_shuffle(!player.shuffle()), cx)
+                }))
+                .on_action(cx.listener(|view, _: &menu::CycleRepeat, _, cx| {
+                    view.control(
+                        |player| {
+                            player.set_repeat(match player.repeat() {
+                                RepeatMode::Off => RepeatMode::All,
+                                RepeatMode::All => RepeatMode::One,
+                                RepeatMode::One => RepeatMode::Off,
+                            })
+                        },
+                        cx,
+                    )
+                }))
+                .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                    if let Some((kind, _)) = view.drag {
+                        if event.dragging() {
+                            view.drag_slider(kind, event.position.x, cx);
+                        } else {
+                            // Released outside the window.
+                            view.end_drag(cx);
+                        }
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|view, _: &MouseUpEvent, _, cx| {
+                        if view.drag.is_some() {
+                            view.end_drag(cx);
+                        }
+                    }),
+                )
+                .child(menubar::render(&theme, self.open_menu, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .children(sidebar)
+                        .child(self.track_table.render(rows, empty)),
+                )
+                .child(transport::render(&theme, &transport, &self.seek_bounds, cx))
+                .child(status_bar::render(&theme, status, &self.volume_bounds, cx));
 
         if let Some(menu_ix) = self.open_menu {
             root = root
@@ -1336,6 +1429,12 @@ impl Render for RootView {
 
         root
     }
+}
+
+/// Puts the tracks in the order of `ids`.
+fn sort_like(tracks: &mut [TrackRow], ids: &[i64]) {
+    let position: HashMap<i64, usize> = ids.iter().copied().zip(0..).collect();
+    tracks.sort_by_key(|track| position.get(&track.id).copied());
 }
 
 fn open_settings(cx: &mut Context<RootView>) {

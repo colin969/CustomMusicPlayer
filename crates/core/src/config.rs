@@ -80,6 +80,12 @@ pub struct SavedState {
     pub shuffle: bool,
     pub repeat: RepeatMode,
     pub filter: FilterState,
+    /// Playlist that was open instead of the filtered library.
+    pub playlist: Option<i64>,
+    /// Track that was playing or paused.
+    pub current: Option<i64>,
+    /// Play order it was in; empty when stopped.
+    pub queue: Vec<i64>,
 }
 
 impl Default for SavedState {
@@ -89,6 +95,9 @@ impl Default for SavedState {
             shuffle: false,
             repeat: RepeatMode::Off,
             filter: FilterState::default(),
+            playlist: None,
+            current: None,
+            queue: Vec::new(),
         }
     }
 }
@@ -102,7 +111,7 @@ impl SavedState {
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        write(path, &serde_json::to_string_pretty(self)?)
+        write(path, &serde_json::to_string(self)?)
     }
 }
 
@@ -169,6 +178,9 @@ mod tests {
                 library_ids: vec![2],
                 ..Default::default()
             },
+            playlist: Some(3),
+            current: Some(5),
+            queue: vec![9, 5, 7],
         };
         let path = dir.dir().join("state.json");
         state.save(&path).unwrap();

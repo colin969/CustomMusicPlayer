@@ -8,6 +8,7 @@ use common::{HEIGHT, Harness, seed_album};
 use core::config::{Config, SavedState};
 use core::db::TempDb;
 use core::db::dao::{albums, libraries};
+use core::engine::PlaybackState;
 use core::metadata;
 use core::playlists::{self, PlaylistKind};
 use core::query;
@@ -746,4 +747,104 @@ fn ui_theme(name: &str) -> Theme {
         "dark" => Theme::dark(),
         _ => Theme::light(),
     }
+}
+
+/// Restarts with what the last run saved, on the same library.
+fn restart(ui: Harness, config: Config, saved: Files) -> Harness {
+    let Harness { db, .. } = ui;
+    let state = SavedState::load(&saved.state).unwrap();
+    Harness::with_services(db, Theme::light(), config, state, Some(saved))
+}
+
+fn now(ui: &Harness) -> Option<String> {
+    ui.read(|r| r.player().current().map(|t| t.title.clone()))
+}
+
+#[test]
+fn the_queue_comes_back_paused_after_a_restart() {
+    let db = library();
+    let dir = db.dir().to_path_buf();
+    let config = Config::default();
+    let mut ui = Harness::with_services(
+        db,
+        Theme::light(),
+        config.clone(),
+        SavedState::default(),
+        Some(files(&dir)),
+    );
+    ui.dispatch(menu::ToggleShuffle);
+    // Only "Beta" is in the queue.
+    ui.click(60.0, MENU_BAR_HEIGHT + 22.0 + ROW * 2.5);
+    assert_eq!(titles(&ui), ["Beta 1", "Beta 2"]);
+    ui.double_click(X, track_y(1));
+    ui.advance(Duration::from_millis(500));
+
+    // The filter is not restored, so the table shows everything.
+    let mut ui = restart(ui, config.clone(), files(&dir));
+    assert_eq!(titles(&ui).len(), 5);
+    assert_eq!(now(&ui).as_deref(), Some("Beta 2"));
+    ui.read(|r| {
+        assert_eq!(r.player().state(), PlaybackState::Paused);
+        assert_eq!(r.player().elapsed(), Duration::ZERO);
+    });
+    assert!(ui.audio.files().is_empty());
+    ui.screenshot("restored");
+
+    // A library change does not replace the old queue.
+    ui.update_root(|root, cx| root.library_changed(cx));
+    ui.key("space");
+    assert_eq!(ui.audio.files(), ["02.flac"]);
+    ui.dispatch(menu::NextTrack);
+    assert_eq!(now(&ui).as_deref(), Some("Beta 1"));
+    ui.dispatch(menu::NextTrack);
+    assert_eq!(now(&ui), None, "the old queue had two tracks");
+
+    // Playing from the table uses the table.
+    ui.double_click(X, track_y(0));
+    assert_eq!(now(&ui).as_deref(), Some("Alpha 1"));
+    assert_eq!(ui.read(|r| r.player().queue().len()), 5);
+    ui.dispatch(menu::Stop);
+    ui.advance(Duration::from_millis(500));
+    let ui = restart(ui, config, files(&dir));
+    assert_eq!(ui.read(|r| r.player().state()), PlaybackState::Stopped);
+}
+
+#[test]
+fn a_playlist_queue_keeps_its_order_after_a_restart() {
+    let db = library();
+    let dir = db.dir().to_path_buf();
+    let ids: Vec<i64> = query::tracks(db.db(), &Default::default())
+        .unwrap()
+        .iter()
+        .map(|track| track.id)
+        .collect();
+    let mix = playlists::create_manual(db.db(), "Mix").unwrap();
+    playlists::add_tracks(db.db(), mix, &[ids[4], ids[0], ids[2]]).unwrap();
+    let config = Config {
+        restore_filter: true,
+        ..Default::default()
+    };
+    let mut ui = Harness::with_services(
+        db,
+        Theme::light(),
+        config.clone(),
+        SavedState::default(),
+        Some(files(&dir)),
+    );
+    ui.click(60.0, playlist_y(0, 1));
+    ui.double_click(X, track_y(0));
+    ui.advance(Duration::from_millis(500));
+    let mut ui = restart(ui, config, files(&dir));
+    assert_eq!(titles(&ui), ["Beta 2", "Alpha 1", "Alpha 3"]);
+    ui.key("space");
+    ui.dispatch(menu::NextTrack);
+    assert_eq!(now(&ui).as_deref(), Some("Alpha 1"));
+
+    // Also when the playlist is not shown again.
+    ui.advance(Duration::from_millis(500));
+    let mut ui = restart(ui, Config::default(), files(&dir));
+    assert_eq!(titles(&ui).len(), 5);
+    ui.key("space");
+    ui.dispatch(menu::NextTrack);
+    assert_eq!(now(&ui).as_deref(), Some("Alpha 3"));
 }

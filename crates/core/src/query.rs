@@ -171,6 +171,14 @@ pub(crate) fn playlist_tracks(db: &Db, playlist_id: i64, order: &[i64]) -> Resul
     Ok(rows)
 }
 
+/// These tracks, in library order. Unknown and missing ones are left out.
+pub fn tracks_by_ids(db: &Db, ids: &[i64]) -> Result<Vec<TrackRow>> {
+    let list: Vec<String> = ids.iter().map(i64::to_string).collect();
+    let clause = " AND t.id IN (SELECT value FROM json_each(?))";
+    let list = Value::Text(format!("[{}]", list.join(",")));
+    select_tracks(db, clause, vec![list])
+}
+
 /// `clauses` are ANDed to the query; see `filter_clauses` for the aliases.
 fn select_tracks(db: &Db, clauses: &str, params: Vec<Value>) -> Result<Vec<TrackRow>> {
     let sql = format!(
