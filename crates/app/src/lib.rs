@@ -3,5 +3,7 @@
 //! pieces such as the theme layer.
 
 pub mod assets;
+pub mod graphics;
+pub mod memory;
 pub mod theme;
 pub mod ui;

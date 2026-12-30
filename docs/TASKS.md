@@ -363,6 +363,32 @@ Known differences from foobar: no spectrum display or output device list, and
   too, because the gain moved behind the decode-ahead buffer.
 - The volume and offset sliders are ramps, as in the reference.
 
+### ✅ OpenGL only when needed (user's request, 2026-12-30)
+- GPUI loads OpenGL next to Vulkan, unused. `app::graphics` hides it at startup;
+  if no window opens, or only a software Vulkan driver is there, the app starts
+  once more with OpenGL. Idle: 18 instead of 24 MB private memory, 6 MB less
+  graphics memory, 7 threads fewer.
+- Without any graphics driver the app exits with an error. It used to keep
+  running without a window.
+- Try the fallback with `VK_DRIVER_FILES=/dev/null`.
+- Tried without gain: no bold font (only a smaller binary).
+
+### ✅ Returning the memory of decoded covers (user's request, 2026-12-30)
+- `app::memory` fixes glibc's limit for returning freed blocks at 128 kB, which
+  otherwise grows. Decoding covers left up to 130 MB behind.
+- Private memory with 1,000 tracks in 100 albums, a quarter with 3000 px covers:
+
+| | Before | After |
+|---|---|---|
+| First launch, idle | 45 MB | 23 MB |
+| First launch, every cover seen | 165 MB | 33 MB |
+| Later launch, idle | 28 MB | 21 MB |
+| Later launch, every cover seen | 47 MB | 31 MB |
+
+- Scrolling was as smooth. `malloc_trim` afterwards adds at most 2 MB.
+- Test malloc settings inside the hidden compositor: `kwin_wayland` has a file
+  capability, so glibc drops `MALLOC_*` variables given to it.
+
 ### Out of scope for now
 Decided by the user on 2026-12-30:
 - **General search box**: the user is considering a different, power-user

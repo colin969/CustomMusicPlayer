@@ -1,11 +1,13 @@
 use std::borrow::Cow;
 
 use app::assets::Assets;
+use app::graphics;
+use app::memory;
 use app::ui::{self, Files, RootView, Services, keys, menu};
 use core::config::{Config, SavedState};
 use core::db::Db;
 use core::engine::Engine;
-use gpui::{App, AppContext, Bounds, QuitMode, TaskExt, WindowBounds, WindowOptions, size};
+use gpui::{App, AppContext, Bounds, QuitMode, WindowBounds, WindowOptions, size};
 use gpui_platform::application;
 
 fn load_bundled_fonts(cx: &App) {
@@ -52,6 +54,9 @@ fn load_config(files: &Files) -> (Config, Option<String>) {
 }
 
 fn main() {
+    memory::return_large_blocks();
+    // SAFETY: nothing has started a thread yet.
+    unsafe { graphics::hide_opengl() };
     application()
         .with_assets(Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
@@ -76,7 +81,7 @@ fn main() {
             });
             let theme = ui::load_theme(&config.theme);
             let bounds = Bounds::centered(None, size(gpui::px(1280.0), gpui::px(800.0)), cx);
-            cx.open_window(
+            let window = cx.open_window(
                 WindowOptions {
                     titlebar: Some(gpui::TitlebarOptions {
                         title: Some(core::app_name().into()),
@@ -88,6 +93,12 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
+                    if window
+                        .gpu_specs()
+                        .is_some_and(|gpu| gpu.is_software_emulated)
+                    {
+                        graphics::restart_with_opengl("no graphics card with Vulkan");
+                    }
                     // Dialogs do not outlive the main window.
                     window.on_window_should_close(cx, |_, cx| {
                         cx.quit();
@@ -102,8 +113,15 @@ fn main() {
                     };
                     cx.new(|cx| RootView::new(db, theme, services, window, cx))
                 },
-            )
-            .detach_and_log_err(cx);
+            );
+            cx.spawn(async move |_| {
+                if let Err(err) = window.await {
+                    graphics::restart_with_opengl(&format!("{err:#}"));
+                    eprintln!("failed to open the window: {err:#}");
+                    std::process::exit(1);
+                }
+            })
+            .detach();
             cx.activate(true);
         });
 }
