@@ -30,7 +30,7 @@ use gpui::{
 };
 
 use art::ArtCache;
-use drag::Drag;
+use drag::{Band, Drag};
 use popup::{Choice, Entry, Popup};
 use slider::{SliderBounds, SliderKind};
 use text_input::TextInput;
@@ -186,6 +186,8 @@ pub struct RootView {
     /// Revision of the queue the table shows, if it does.
     shown_queue: u64,
     dragging: Drag,
+    /// Tracks being selected with the mouse.
+    band: Option<Band>,
     undo_steps: Vec<Step>,
     redo_steps: Vec<Step>,
     undoing: bool,
@@ -268,6 +270,7 @@ impl RootView {
             shown: None,
             shown_queue: 0,
             dragging: Drag::default(),
+            band: None,
             undo_steps: Vec::new(),
             redo_steps: Vec::new(),
             undoing: false,
@@ -1461,6 +1464,7 @@ impl Render for RootView {
                 .on_action(cx.listener(|_, _: &menu::About, _, cx| cx.defer(about::open)))
                 .on_action(cx.listener(|view, _: &keys::Dismiss, window, cx| {
                     cx.stop_active_drag(window);
+                    view.cancel_band();
                     view.open_menu = None;
                     view.popup = None;
                     cx.notify();
@@ -1580,6 +1584,11 @@ impl Render for RootView {
                             view.end_drag(cx);
                         }
                     }
+                    if event.dragging() {
+                        view.drag_band(event.position, cx);
+                    } else {
+                        view.band = None;
+                    }
                 }))
                 .on_mouse_up(
                     MouseButton::Left,
@@ -1587,6 +1596,7 @@ impl Render for RootView {
                         if view.drag.is_some() {
                             view.end_drag(cx);
                         }
+                        view.band = None;
                     }),
                 )
                 .child(menubar::render(&theme, self.open_menu, cx))

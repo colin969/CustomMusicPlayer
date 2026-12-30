@@ -332,6 +332,9 @@ Known differences from foobar: no spectrum display or output device list, and
 - **Libraries per track** (migration 5), measured first; see PLAN §5.4.
 - **Queue** as a temporary playlist with its own view; rules in PLAN §6.1.
 - **Flat list** for the queue and manual playlists.
+- **Selecting by dragging** from empty space (`Band` in `ui/drag.rs`). Ctrl or
+  Shift adds, a click clears, Escape takes it back. No extra strip to start from
+  in flat lists (user's choice).
 - Verify: `opus`, `player`, `scan`, `query`, `edit`, `migrations` tests in `core`
   and the queue tests in `editing.rs`.
 

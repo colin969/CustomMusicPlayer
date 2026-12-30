@@ -5,15 +5,16 @@
 //! pattern): only the visible rows are built and laid out.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use core::query::TrackRow;
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Div, Entity, InteractiveElement, IntoElement,
-    ListAlignment, ListOffset, ListState, MouseButton, ObjectFit, ParentElement, Pixels, Point,
-    RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window,
-    div, img, list, px, rgb,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
+    Pixels, Point, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    WeakEntity, Window, div, img, list, point, px, rgb,
 };
 
 use super::RootView;
@@ -462,6 +463,59 @@ impl TrackTable {
         )
     }
 
+    /// The table row at the height of `pointer`, or the number of rows if it is
+    /// below everything. `None` where the rows are not laid out.
+    fn row_at(&self, y: Pixels) -> Option<usize> {
+        for row in self.list_state.logical_scroll_top().item_ix..self.rows.len() {
+            if y < self.list_state.bounds_for_item(row)?.bottom() {
+                return Some(row);
+            }
+        }
+        Some(self.rows.len())
+    }
+
+    /// Whether `pointer` is on the album art or a gap, where nothing can be
+    /// clicked.
+    pub fn is_empty_space(&self, pointer: Point<Pixels>) -> bool {
+        let view = self.list_state.viewport_bounds();
+        if !view.contains(&pointer) {
+            return false;
+        }
+        match self.row_at(pointer.y).map(|row| self.rows.get(row)) {
+            Some(Some(TableRow::Group { .. })) | None => false,
+            Some(Some(TableRow::Track { .. })) => {
+                pointer.x < view.left() + px(art_column(self.by_album))
+            }
+            Some(Some(TableRow::Filler { .. }) | None) => true,
+        }
+    }
+
+    /// The track at the height of `pointer`, as a range of indexes. Between
+    /// tracks it is empty. Heights outside the table count as its edges.
+    pub fn tracks_at(&self, pointer: Point<Pixels>) -> Option<Range<usize>> {
+        let view = self.list_state.viewport_bounds();
+        let y = pointer.y.min(view.bottom() - px(1.0)).max(view.top());
+        let row = self.row_at(y)?;
+        // Headings and fillers are between the tracks around them.
+        let before = |row: usize| {
+            let index = self.rows[..row].iter().rev().find_map(|row| match row {
+                TableRow::Track { index, .. } => Some(index + 1),
+                _ => None,
+            });
+            index.unwrap_or(0)
+        };
+        Some(match self.rows.get(row) {
+            Some(TableRow::Track { index, .. }) => *index..index + 1,
+            _ => before(row)..before(row),
+        })
+    }
+
+    /// `pointer`, moved into the table if it is outside.
+    pub fn clamp(&self, pointer: Point<Pixels>) -> Point<Pixels> {
+        let view = self.list_state.viewport_bounds();
+        point(pointer.x, pointer.y.max(view.top()).min(view.bottom()))
+    }
+
     /// Scrolls a little if `pointer` is near the upper or lower edge.
     pub fn scroll_near_edge(&self, pointer: Point<Pixels>, edge: Pixels) -> bool {
         let bounds = self.list_state.viewport_bounds();
@@ -581,7 +635,14 @@ impl TrackTable {
         } else {
             let rows = self.rows.clone();
             let by_album = self.by_album;
+            let select_root = root.clone();
             let mut body = div()
+                .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
+                    let (pointer, modifiers) = (event.position, event.modifiers);
+                    select_root
+                        .update(cx, |root, cx| root.start_band(pointer, modifiers, cx))
+                        .ok();
+                })
                 .relative()
                 .flex()
                 .flex_1()

@@ -1,11 +1,14 @@
-//! Dragging tracks and playlists.
+//! Dragging tracks and playlists, and selecting tracks by dragging.
 
+use std::collections::HashSet;
+use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 use core::playlists;
 use gpui::{
-    Context, IntoElement, ParentElement, Pixels, Point, Render, SharedString, Styled, Window, div,
-    px, rgb,
+    Context, IntoElement, Modifiers, ParentElement, Pixels, Point, Render, SharedString, Styled,
+    Window, div, px, rgb,
 };
 
 use super::RootView;
@@ -40,6 +43,21 @@ pub struct Drag {
     pub line: Option<DropLine>,
     /// Playlist next to which the dragged one would land, and whether below.
     pub playlist: Option<(i64, bool)>,
+}
+
+/// Pointer movement below this is still a click.
+const BAND_THRESHOLD: f32 = 3.0;
+
+/// Tracks being selected by dragging from an empty part of the table. The
+/// tracks span its width, so only the height matters.
+pub struct Band {
+    /// Where it started, in the window and as a range of tracks.
+    from: Point<Pixels>,
+    start: Range<usize>,
+    pointer: Point<Pixels>,
+    moved: bool,
+    /// Tracks that stay selected besides those in the band.
+    keep: Rc<HashSet<i64>>,
 }
 
 /// Label that follows the pointer.
@@ -83,6 +101,105 @@ impl Render for Ghost {
 }
 
 impl RootView {
+    /// The left button was pressed over the table. On an empty part of it, that
+    /// starts a selection and clears the old one, unless Ctrl or Shift is held.
+    pub(super) fn start_band(
+        &mut self,
+        pointer: Point<Pixels>,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.track_table.is_empty_space(pointer) {
+            return;
+        }
+        let Some(start) = self.track_table.tracks_at(pointer) else {
+            return;
+        };
+        if !modifiers.control && !modifiers.shift {
+            self.selected = Rc::default();
+            self.anchor = None;
+            self.lead = None;
+        }
+        self.band = Some(Band {
+            from: pointer,
+            start,
+            pointer,
+            moved: false,
+            keep: self.selected.clone(),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn drag_band(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(band) = &mut self.band else { return };
+        band.pointer = pointer;
+        if !band.moved {
+            if (pointer.y - band.from.y).abs() < px(BAND_THRESHOLD) {
+                return;
+            }
+            band.moved = true;
+            self.scroll_with_band(cx);
+        }
+        self.select_band(cx);
+    }
+
+    /// Selects what the band covers.
+    fn select_band(&mut self, cx: &mut Context<Self>) {
+        let Some(band) = &self.band else { return };
+        let Some(end) = self.track_table.tracks_at(band.pointer) else {
+            return;
+        };
+        let covered = band.start.start.min(end.start)..band.start.end.max(end.end);
+        let Some(tracks) = self.tracks.get(covered) else {
+            return;
+        };
+        let mut selected = (*band.keep).clone();
+        selected.extend(tracks.iter().map(|track| track.id));
+        if selected == *self.selected {
+            return;
+        }
+        let (first, last) = (tracks.first(), tracks.last());
+        let down = end.start >= band.start.start;
+        let (anchor, lead) = if down { (first, last) } else { (last, first) };
+        if anchor.is_some() || selected.is_empty() {
+            self.anchor = anchor.map(|track| track.id);
+            self.lead = lead.map(|track| track.id);
+        }
+        self.selected = Rc::new(selected);
+        cx.notify();
+    }
+
+    /// Scrolls the table while the pointer is near its edge or beyond it.
+    fn scroll_with_band(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SCROLL_INTERVAL).await;
+                let going = this.update(cx, |view, cx| {
+                    let Some(band) = &view.band else { return false };
+                    let pointer = view.track_table.clamp(band.pointer);
+                    if view.track_table.scroll_near_edge(pointer, px(SCROLL_EDGE)) {
+                        view.select_band(cx);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(going, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Escape: takes back what the band has selected.
+    pub(super) fn cancel_band(&mut self) {
+        if let Some(band) = self.band.take() {
+            self.selected = band.keep;
+            self.anchor = None;
+            self.lead = None;
+        }
+    }
+
     /// Starts dragging the selection, or just this track if it is not part of
     /// it. Returns the label for the pointer.
     pub(super) fn drag_track(&mut self, id: i64, cx: &mut Context<Self>) -> String {

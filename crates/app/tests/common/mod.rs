@@ -302,7 +302,13 @@ impl Harness {
 
     /// Drags without letting go, so that the feedback can be seen.
     pub fn drag_hold(&mut self, from: (f32, f32), to: (f32, f32)) {
-        self.press(from.0, from.1, 1);
+        self.drag_hold_with(from, to, Modifiers::none());
+    }
+
+    /// `modifiers` are held when the button goes down.
+    pub fn drag_hold_with(&mut self, from: (f32, f32), to: (f32, f32), modifiers: Modifiers) {
+        self.move_mouse(from.0, from.1);
+        self.button(from.0, from.1, 1, MouseButton::Left, modifiers, true);
         for step in 1..=4 {
             let part = step as f32 / 4.0;
             let x = from.0 + (to.0 - from.0) * part;

@@ -469,7 +469,8 @@ Components:
   rows with columns Artist | # | Title | Album | Year | Bitrate | Length.
   Follows the `data_table` example (columns + custom scrollbar). The queue and
   manual playlists have their own order, so they are a flat list without album
-  headers and art.
+  headers and art. Dragging from empty space (the art column, the gap below a
+  short album, below the last track) selects tracks; dragging a track moves it.
 - **StatusBar** — item count, playback status, totals, codec line, volume slider.
 - **ArtPanel** — bottom-left album art (currently playing), smoothly scaled.
 

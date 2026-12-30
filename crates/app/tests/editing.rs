@@ -1038,3 +1038,81 @@ fn a_queue_that_is_not_playing_comes_back_too() {
     ui.update_root(|root, cx| root.library_changed(cx));
     assert_eq!(titles(&ui), ["Alpha 3", "Renamed"]);
 }
+
+fn selected(ui: &Harness) -> Vec<String> {
+    ui.read(|r| r.selection().iter().map(|t| t.title.clone()).collect())
+}
+
+#[test]
+fn dragging_from_empty_space_selects_tracks() {
+    let mut ui = Harness::new(library(), Theme::light());
+    let cover = SIDEBAR_WIDTH + 80.0;
+    // The art is 150 high with a gap of 10 below it, then comes "Beta".
+    let table_top = MENU_BAR_HEIGHT + ROW + 2.0;
+    let beta_y = |ix: usize| table_top + ROW + 160.0 + ROW * (ix as f32 + 1.5);
+
+    // From a cover, across albums.
+    ui.drag_hold((cover, track_y(1)), (X, beta_y(0)));
+    assert_eq!(selected(&ui), ["Alpha 2", "Alpha 3", "Beta 1"]);
+    ui.screenshot("drag-select");
+    // It shrinks again and also goes the other way.
+    ui.drag_hold((cover, track_y(1)), (X, track_y(0)));
+    assert_eq!(selected(&ui), ["Alpha 1", "Alpha 2"]);
+    ui.drop_at((X, track_y(0)));
+    ui.move_mouse(X, beta_y(1));
+    assert_eq!(selected(&ui), ["Alpha 1", "Alpha 2"], "it has ended");
+
+    // From the gap next to the cover, adding to the selection.
+    let gap = (X, track_y(4));
+    ui.drag_hold_with(gap, (X, beta_y(1)), Modifiers::control());
+    ui.drop_at((X, beta_y(1)));
+    assert_eq!(selected(&ui), ["Alpha 1", "Alpha 2", "Beta 1", "Beta 2"]);
+    // A click there clears it. So does one on a cover, without selecting.
+    ui.click(gap.0, gap.1);
+    assert!(selected(&ui).is_empty());
+    ui.click(X, track_y(0));
+    ui.click(cover, track_y(0));
+    assert!(selected(&ui).is_empty());
+
+    // From below everything. Escape takes it back.
+    let below = (X, beta_y(12));
+    ui.drag_hold(below, (X, beta_y(1)));
+    assert_eq!(selected(&ui), ["Beta 2"]);
+    ui.key("escape");
+    assert!(selected(&ui).is_empty());
+    ui.drop_at((X, beta_y(1)));
+
+    // Tracks are still moved, not selected.
+    ui.drag_hold((X, track_y(0)), (X, track_y(2)));
+    assert_eq!(selected(&ui), ["Alpha 1"]);
+    ui.drop_at((X, track_y(2)));
+
+    // In a flat list there is only the space below.
+    ui.key("ctrl-a");
+    ui.right_click(X, track_y(0));
+    ui.click(X + 30.0, entry_y(track_y(0), 1)); // Add to Queue
+    ui.click(60.0, queue_y(0));
+    assert_eq!(titles(&ui).len(), 5);
+    ui.drag_hold((X, flat_y(9)), (X, flat_y(3)));
+    ui.drop_at((X, flat_y(3)));
+    assert_eq!(selected(&ui).len(), 2);
+}
+
+#[test]
+fn selecting_by_dragging_scrolls_the_list() {
+    let db = TempDb::new().unwrap();
+    seed_album(&db, "Alpha", "Aki", 100);
+    let mut ui = Harness::new(db, Theme::light());
+    let bottom = HEIGHT - STATUS_BAR_HEIGHT - TRANSPORT_HEIGHT;
+    let from = (SIDEBAR_WIDTH + 80.0, track_y(1));
+    ui.drag_hold(from, (from.0, bottom + 20.0)); // past the edge
+    let before = selected(&ui).len();
+    assert!(before < 60, "{before}");
+    for _ in 0..400 {
+        ui.advance(Duration::from_millis(16));
+    }
+    let selected = selected(&ui);
+    assert_eq!(selected.len(), 99);
+    assert_eq!(selected[0], "Alpha 2");
+    ui.drop_at((from.0, bottom + 20.0));
+}
