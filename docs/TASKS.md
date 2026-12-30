@@ -53,7 +53,7 @@ fixes them. Do not fold visual fixes into the QA agent's job.
 
 ## Phase A — Foundations
 
-### T01 — Workspace scaffold + GPUI hello window
+### ✅ T01 — Workspace scaffold + GPUI hello window
 - Create Cargo workspace: `crates/core` (no GPUI dep) + `crates/app` (depends on
   `core`).
 - Add `gpui` + `gpui_platform` (features `wayland`, `x11`), plus `serde`,
@@ -63,7 +63,7 @@ fixes them. Do not fold visual fixes into the QA agent's job.
   machine (manual). Record exact system deps still missing (see
   [gpui/getting-started.md](./gpui/getting-started.md)).
 
-### T02 — Theme layer + JSON themes
+### ✅ T02 — Theme layer + JSON themes
 - `core` or `app`: `Theme` struct with named tokens (chrome bg, list bg,
   gridline, text, accent, selection, row height, base font size).
 - JSON loader with fallback to defaults; ship `themes/light.json` +
@@ -71,7 +71,7 @@ fixes them. Do not fold visual fixes into the QA agent's job.
 - Verify: unit tests — valid JSON loads, missing/partial JSON falls back to
   defaults, dark/light differ.
 
-### T03 — Fonts
+### ✅ T03 — Fonts
 - Acquire Noto Sans CJK JP (regular + bold; OFL). Bundle in
   `crates/app/assets/fonts`; if too large, load the system-installed family via
   fontconfig with a bundled fallback.

@@ -1,0 +1,10 @@
+{
+  "chrome_bg": "#202020",
+  "list_bg": "#181818",
+  "gridline": "#333333",
+  "text": "#e8e8e8",
+  "accent": "#4f9cf9",
+  "selection": "#2f4f73",
+  "row_height": 22.0,
+  "base_font_size": 12.0
+}
