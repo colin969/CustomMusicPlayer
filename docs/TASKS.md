@@ -321,6 +321,11 @@ Known differences from foobar: no spectrum display or output device list, and
   `state.json`. The track always starts paused at 0:00. If the table shows
   something else than the old queue, that queue goes on until the view changes
   or a track is played from the table.
+- **Split albums**: after new files are added, albums in one folder with the same
+  title but different album artists are offered one common album artist
+  (`core::album_artist`). Nothing is written unless confirmed, and it can be
+  undone. Library > Fix Missing Album Artists… checks the whole library.
+- Verify: tests in `core` (player, album_artist) and `editing.rs`.
 
 ### Out of scope for now
 Decided by the user on 2026-12-30:

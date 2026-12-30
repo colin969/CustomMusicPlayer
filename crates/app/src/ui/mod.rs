@@ -11,10 +11,11 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use core::album_artist;
 use core::config::{Config, SavedState};
 use core::db::Db;
 use core::db::dao::libraries;
-use core::edit::{self, Step};
+use core::edit::{self, LibraryEdits, Step, TrackEdit};
 use core::engine::PlaybackState;
 use core::player::{OpenOutput, Player};
 use core::playlists::{self, Playlist, PlaylistKind};
@@ -39,6 +40,7 @@ use transport::Transport;
 use crate::theme::Theme;
 
 mod about;
+mod album_artists;
 mod art;
 mod drag;
 pub mod keys;
@@ -383,6 +385,69 @@ impl RootView {
         self.control(|player| command(player, selected), cx);
     }
 
+    /// Looks for albums that were split up by their album artists and offers to
+    /// fix them. `added_since` limits it to new tracks and stays silent when
+    /// there is nothing to do.
+    fn check_album_artists(&mut self, added_since: Option<i64>, cx: &mut Context<Self>) {
+        let db = self.db.clone();
+        let search = cx
+            .background_executor()
+            .spawn(async move { album_artist::find(&db, added_since) });
+        cx.spawn(async move |this, cx| {
+            let result = search.await;
+            this.update(cx, |view, cx| {
+                match result {
+                    Ok(found) if !found.is_empty() => {
+                        let root = cx.weak_entity();
+                        cx.defer(move |cx| album_artists::open(root, found, cx));
+                    }
+                    Ok(_) if added_since.is_some() => {}
+                    Ok(_) => view.status = "No album is missing its album artist".into(),
+                    Err(err) => view.status = format!("{err:#}").into(),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Writes the album artists to the files. Can be undone.
+    fn set_album_artists(&mut self, edits: Vec<TrackEdit>, cx: &mut Context<Self>) {
+        self.status = "Saving album artists…".into();
+        cx.notify();
+        let db = self.db.clone();
+        let total = edits.len();
+        let saving = cx
+            .background_executor()
+            .spawn(async move { edit::apply(&db, &edits, &LibraryEdits::default()) });
+        cx.spawn(async move |this, cx| {
+            let result = saving.await;
+            this.update(cx, |view, cx| {
+                view.status = match result {
+                    Ok(outcome) => {
+                        if let Some(step) = outcome.step {
+                            view.can_undo(step);
+                        }
+                        let files = if total == 1 { "file" } else { "files" };
+                        match outcome.errors.as_slice() {
+                            [] => format!("Album artist saved to {total} {files}"),
+                            [error, ..] => format!(
+                                "{} of {total} {files} not saved: {error}",
+                                outcome.errors.len()
+                            ),
+                        }
+                    }
+                    Err(err) => format!("Not saved: {err:#}"),
+                }
+                .into();
+                view.library_changed(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Scans the music folders in the background.
     fn scan(&mut self, cx: &mut Context<Self>) {
         if self.scanning.is_some() {
@@ -393,6 +458,9 @@ impl RootView {
         self.scanning = Some(events);
         self.status = "Scanning…".into();
         cx.notify();
+        let started = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis() as i64);
         let roots = self.config.library_roots.clone();
         let db = self.db.clone();
         let scan = cx
@@ -406,6 +474,9 @@ impl RootView {
                     Ok(stats) => {
                         if stats.added + stats.updated + stats.missing + stats.moved > 0 {
                             view.library_changed(cx);
+                        }
+                        if stats.added > 0 {
+                            view.check_album_artists(Some(started), cx);
                         }
                         let mut status = format!(
                             "Scan complete: {} added, {} updated, {} unchanged, {} missing",
@@ -1331,6 +1402,9 @@ impl Render for RootView {
                 .on_action(cx.listener(|view, _: &menu::SelectAll, _, cx| view.select_all(cx)))
                 .on_action(cx.listener(|_, _: &menu::Preferences, _, cx| open_settings(cx)))
                 .on_action(cx.listener(|_, _: &menu::ManageLibraries, _, cx| open_settings(cx)))
+                .on_action(cx.listener(|view, _: &menu::FixAlbumArtists, _, cx| {
+                    view.check_album_artists(None, cx)
+                }))
                 .on_action(cx.listener(|view, _: &menu::ToggleTheme, _, cx| {
                     let other = if view.config.theme == "dark" {
                         "light"

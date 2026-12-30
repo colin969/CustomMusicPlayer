@@ -848,3 +848,56 @@ fn a_playlist_queue_keeps_its_order_after_a_restart() {
     ui.dispatch(menu::NextTrack);
     assert_eq!(now(&ui).as_deref(), Some("Alpha 3"));
 }
+
+#[test]
+fn importing_a_split_album_offers_one_album_artist() {
+    let db = TempDb::new().unwrap();
+    let dir = common::real_files(&db, 3);
+    for (n, artist) in [(1, "Aki"), (2, "Bo"), (3, "Cy")] {
+        let tags = metadata::TagEdits {
+            artists: Some(artist.into()),
+            album_artists: Some(String::new()),
+            ..Default::default()
+        };
+        metadata::write(&dir.join(format!("{n}.flac")), &tags).unwrap();
+    }
+    let album_artists = |ui: &Harness| -> Vec<String> {
+        ui.read(|r| r.tracks().iter().map(|t| t.album_artists.clone()).collect())
+    };
+    let mut ui = Harness::with_roots(db, Theme::light(), vec![dir.clone()]);
+    assert_eq!(album_artists(&ui), ["Aki", "Bo", "Cy"]);
+    assert!(ui.dialog_open());
+    ui.enter_dialog();
+    ui.screenshot("album-artists");
+    // Nothing is written until it is confirmed.
+    ui.key("escape");
+    assert!(!ui.dialog_open());
+    assert_eq!(
+        metadata::read(&dir.join("1.flac"))
+            .unwrap()
+            .raw
+            .album_artists,
+        ""
+    );
+
+    // It only asks about new files by itself, but can be asked for.
+    ui.leave_dialog();
+    ui.key("f5");
+    assert!(!ui.dialog_open());
+    ui.dispatch(menu::FixAlbumArtists);
+    ui.enter_dialog();
+    ui.key("enter");
+    assert!(!ui.dialog_open());
+    ui.leave_dialog();
+    assert_eq!(album_artists(&ui), ["Various Artists"; 3]);
+    let meta = metadata::read(&dir.join("2.flac")).unwrap();
+    assert_eq!(
+        (meta.raw.album_artists.as_str(), meta.raw.artists.as_str()),
+        ("Various Artists", "Bo")
+    );
+
+    ui.key("ctrl-z");
+    let mut undone = album_artists(&ui);
+    undone.sort();
+    assert_eq!(undone, ["Aki", "Bo", "Cy"]);
+}

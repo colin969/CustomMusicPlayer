@@ -95,6 +95,12 @@ it again. Tags are restored from a backup of the edited fields (`TagBackup` in
 `core::metadata`), covers included. A file whose time or size changed since is
 skipped and reported. Steps live in memory only.
 
+## Album artists — `core::album_artist`
+
+`find(db, added_since: Option<i64>) -> Vec<Suggestion>` lists albums split up by
+differing or missing album artists, per folder. `Suggestion::edits(artist)` gives
+the changes for `edit::apply`. Reads files: call it in the background.
+
 ## Scan — `core::scan`
 
 ```rust

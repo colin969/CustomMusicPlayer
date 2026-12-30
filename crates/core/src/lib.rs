@@ -1,6 +1,7 @@
 //! Backend core for Custom Music Player: database, metadata, scanning,
 //! querying, playback and configuration. No GPUI dependency.
 
+pub mod album_artist;
 pub mod art;
 pub mod config;
 pub mod db;
