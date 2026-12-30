@@ -24,9 +24,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$box/data" "$box/config/custom-music-player" "$box/cache"
+# Debug builds use their own folder names.
+mkdir -p "$box/data" "$box/config/custom-music-player-dev" "$box/cache"
 [[ -d $repo/test_audio ]] &&
-    printf 'library_roots = ["%s"]\n' "$repo/test_audio" >"$box/config/custom-music-player/config.toml"
+    printf 'library_roots = ["%s"]\n' "$repo/test_audio" >"$box/config/custom-music-player-dev/config.toml"
 cat >"$box/session.sh" <<S
 "$repo/target/debug/app" >"$box/app.log" 2>&1 &
 app=\$!

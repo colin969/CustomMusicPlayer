@@ -37,7 +37,8 @@ Present via pkg-config: `fontconfig`, `wayland-client`, `xkbcommon`, `xcb`,
 ## Testing the UI
 
 Never test against the desktop session or the real library
-(`~/.local/share/custom-music-player`). Two sandboxed ways, both verified here:
+(`~/.local/share/custom-music-player`). Debug builds use folders ending in
+`-dev`, release builds the real ones, so set the XDG folders for those. Two sandboxed ways, both verified here:
 
 1. **Headless harness (default)** — `crates/app/tests/ui.rs` (main window) and
    `editing.rs` (tag editor, playlists, settings) with `tests/common/mod.rs`. Runs the real `RootView` on a temporary DB with real

@@ -312,6 +312,10 @@ when selected in the dark theme. The window is now at least 900x600.
 Known differences from foobar: no spectrum display or output device list, and
 "All (N)" counts tracks rather than artists or albums.
 
+### ✅ After Phase E (user's notes from using the installed app)
+- **Development data**: debug builds use `custom-music-player-dev` folders. With
+  no music folders set, the app hides leftover tracks at startup.
+
 ### Out of scope for now
 Decided by the user on 2026-12-30:
 - **General search box**: the user is considering a different, power-user

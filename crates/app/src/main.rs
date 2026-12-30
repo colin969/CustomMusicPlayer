@@ -62,6 +62,14 @@ fn main() {
             let db = open_library();
             let files = Files::default_location();
             let (config, notice) = load_config(&files);
+            // No scan runs without folders, so tracks left from earlier ones
+            // would stay visible. Not after a mistake in the settings, though.
+            if config.library_roots.is_empty()
+                && notice.is_none()
+                && let Err(err) = core::scan::scan(&[], &db, None)
+            {
+                eprintln!("{err:#}");
+            }
             let state = SavedState::load(&files.state).unwrap_or_else(|err| {
                 eprintln!("{err:#}");
                 SavedState::default()

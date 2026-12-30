@@ -66,7 +66,13 @@ pub const FONT_FAMILY: &str = "Noto Sans CJK JP";
 /// Matches the desktop launcher, so that windows get its icon.
 pub const APP_ID: &str = "custom-music-player";
 
-const APP_DIR_NAME: &str = "custom-music-player";
+/// Debug builds keep their own library and settings, so that trying things out
+/// never touches the installed app's.
+const APP_DIR_NAME: &str = if cfg!(debug_assertions) {
+    "custom-music-player-dev"
+} else {
+    "custom-music-player"
+};
 
 /// `$XDG_CONFIG_HOME/custom-music-player` (default `~/.config/...`).
 pub fn config_dir() -> PathBuf {
