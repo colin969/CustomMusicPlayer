@@ -16,7 +16,7 @@ Build a native Linux executable that:
    **smoothly scaled** album art (no aliasing).
 3. Applies **per-song and per-album volume offsets (dB)**, song taking
    precedence over album.
-4. Supports **"libraries"** — user-defined tags on albums (Music, Soundtrack,
+4. Supports **"libraries"** — user-defined tags on tracks (Music, Soundtrack,
    Audiobook, ASMR, …) with a multiselect filter that scopes playback/shuffle.
 5. Provides an in-app **tag editor** (Metadata / Details / ReplayGain / Artwork
    tabs) that reads and **writes file tags** back on edit.
@@ -85,13 +85,13 @@ dependency, so the index/scan/query/gain logic is testable with plain `cargo tes
 - **Track** — one audio file. Holds scalar tags (title, numbers, year, genre,
   comment, bitrate, sample rate, channels, duration, codec, path, mtime/size).
 - **Album** — grouping of tracks. Has its own tags (title, year, genre) and the
-  app-owned `album_gain_db` + library tags.
+  app-owned `album_gain_db`.
 - **Artist** — a distinct, normalized name string. Roles distinguish where it
   appears: **album artist**, **track artist**, **composer**, **performer**.
   (foobar's sidebar "Artist" facet = album artist; the track column = track
   artist.)
 - **Library** — an app-owned tag (e.g. Music, Soundtrack, Audiobook, ASMR),
-  many-to-many with albums.
+  many-to-many with tracks. (With albums until 2026-12-30.)
 - **Cover art** — either embedded in the file or a loose image in the album
   folder; we extract once and cache to disk + memory.
 
@@ -108,7 +108,7 @@ separately.
 
 Albums are keyed by a stable **`key = normalize(title) || NUL || sorted(normalized album artist names)`**
 (rather than a synthetic autoincrement id), so an album survives a rescan that
-re-reads the same tags. App-owned metadata (`album_gain_db`, library tags) is
+re-reads the same tags. App-owned metadata (`album_gain_db`) is
 attached to this key. When a retag changes an album's title/artists (see §7),
 we migrate the app metadata to the new key.
 
@@ -148,11 +148,12 @@ CREATE TABLE album_artists (
     PRIMARY KEY (album_id, artist_id)
 );
 
-CREATE TABLE album_libraries (
-    album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+-- Replaced album_libraries in migration 5.
+CREATE TABLE track_libraries (
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
     library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-    PRIMARY KEY (album_id, library_id)
-);
+    PRIMARY KEY (track_id, library_id)
+) WITHOUT ROWID;
 
 CREATE TABLE tracks (
     id INTEGER PRIMARY KEY,
@@ -197,7 +198,7 @@ CREATE INDEX idx_tracks_missing   ON tracks(missing);
 CREATE INDEX idx_tracks_title     ON tracks(title COLLATE NOCASE);
 CREATE INDEX idx_album_artists_artist ON album_artists(artist_id);
 CREATE INDEX idx_track_artists_artist ON track_artists(artist_id);
-CREATE INDEX idx_album_libraries_lib   ON album_libraries(library_id);
+CREATE INDEX idx_track_libraries_lib   ON track_libraries(library_id);
 
 -- Full-text search (title / album title / artist / composer)
 CREATE VIRTUAL TABLE track_search USING fts5(
@@ -318,9 +319,8 @@ JOIN artists ar ON ar.id = aa.artist_id
 WHERE t.missing = 0
   AND (:artist IS NULL OR a.id IN (SELECT album_id FROM album_artists WHERE artist_id = :artist))
   AND (:album  IS NULL OR a.id = :album)
-  AND (:libs_empty OR EXISTS (
-        SELECT 1 FROM album_libraries al
-        WHERE al.album_id = a.id AND al.library_id IN :libs))
+  AND (:libs_empty OR t.id IN (
+        SELECT track_id FROM track_libraries WHERE library_id IN :libs))
 GROUP BY t.id
 ORDER BY a.title, t.disc_number, t.track_number, t.title;
 ```
@@ -328,10 +328,13 @@ ORDER BY a.title, t.disc_number, t.track_number, t.title;
 - **Facets** (`distinct_artists`, `distinct_albums`, with counts) are separate
   grouped queries, themselves scoped by the *other* active filters (foobar-style
   "facets" that shrink as you filter).
-- **Library filter semantics**: an album matches if it has *any* of the selected
-  libraries (OR). Empty selection = no restriction. (Confirm default in §11.)
-- Playback/shuffle always uses `query::tracks(current_filter)` as its pool, so
-  "shuffle only the libraries I selected" falls out naturally.
+- **Library filter semantics**: a track matches if it is in *any* of the selected
+  libraries (OR). Empty selection = no restriction. Per track, so that e.g.
+  instrumentals can be kept out of an album. Measured with 20,000 tracks before
+  the change: no slower than per album (one large library 131 ms instead of
+  187 ms for all four queries, a small one 22 ms instead of 35 ms).
+- Playing something from a filtered list queues that list, so "shuffle only the
+  libraries I selected" falls out naturally.
 
 ### 5.5 `library` (facade)
 
@@ -342,7 +345,7 @@ scan_roots() -> progress stream
 tracks(filter) / artists(filter) / albums(filter)
 set_track_gain(track_id, Option<f64>)
 set_album_gain(album_id, Option<f64>)
-set_album_libraries(album_id, Vec<library_id>)
+set_track_libraries(track_id, Vec<library_id>)
 create_playlist(name, Manual|Dynamic(filter)) / add_to_playlist(...) / resolve_playlist(id)
 edit_tags(track_ids, field_edits)   # writes files + DB, reconciles artists/albums
 ```
@@ -356,11 +359,20 @@ what changed.
 
 ### 6.1 Queue and shuffle
 
-- The **play queue** is a snapshot `Vec<track_id>` of `query::tracks(filter)`.
-- **Shuffle** = Fisher–Yates of that snapshot; cursor walks it. New filter
-  selection rebuilds the snapshot. Repeat off/all/one.
-- Playback is independent of the UI selection: the queue is derived from the
-  *filter*, not from what's visibly selected.
+- The **play queue** is a temporary playlist of its own (user's choice,
+  2026-12-30). Double-clicking a track anywhere but in the queue replaces it with
+  the list shown, starting at that track; playing several selected tracks (Enter
+  or the context menu) replaces it with just those. Changing the filter or view
+  does not touch it.
+- In the queue view, double-clicking skips to that track. Tracks can be
+  reordered and removed as in a manual playlist, and added from anywhere with
+  Add to Queue or by dropping them on the queue. They go last; a track is only in
+  the queue once.
+- The current track plays on if it is removed; the one after it follows.
+- **Shuffle** = Fisher–Yates of the queue; the view shows the play order.
+  Turning it off restores the original order. Repeat off/all/one.
+- The queue is saved, playing or not. The play button starts it when stopped; if
+  it is empty, it starts what the table shows.
 
 ### 6.2 Gain application
 
@@ -401,7 +413,7 @@ assume files never change on disk.**
   first pass; a `notify`-crate watcher is a later enhancement.
 - **App-owned metadata survives external retags**: because albums are keyed by
   `(title, album artists)`, a re-tag that leaves identity unchanged keeps its
-  offset + library tags. If a whole album is renamed it keeps its settings; if
+  offset, and tracks keep their libraries. If a whole album is renamed it keeps its settings; if
   its new name is an album that already exists, the two merge and the existing
   album's settings win.
 - **Moved files** keep their track, and with it playlists and offsets, when the
@@ -452,7 +464,9 @@ Components:
 - **TrackTable** — `uniform_list`-style virtualized rows mixing two row types:
   album group headers (art thumbnail + "album artist / album title") and track
   rows with columns Artist | # | Title | Album | Year | Bitrate | Length.
-  Follows the `data_table` example (columns + custom scrollbar).
+  Follows the `data_table` example (columns + custom scrollbar). The queue and
+  manual playlists have their own order, so they are a flat list without album
+  headers and art.
 - **StatusBar** — item count, playback status, totals, codec line, volume slider.
 - **ArtPanel** — bottom-left album art (currently playing), smoothly scaled.
 
@@ -491,16 +505,15 @@ Components:
 
 - Seeded `Music`, `Soundtrack`, `Audiobook`, `ASMR`; users can add/rename/remove
   libraries.
-- New tracks from scan → their album gets the default library automatically.
-  That is `Music`, also after renaming it. If the user removes it, new albums
-  get no library and only show under "All".
-  (Existing unchanged albums keep their tags.)
+- New tracks from scan join the libraries of their album if all its tracks are in
+  the same ones, else the default library. That is `Music`, also after renaming
+  it. If the user removes it, they get no library and only show under "All".
 - UI: multiselect list in the sidebar; the set of selected libraries is part of
   `FilterState` and scopes the tracklist *and* shuffle/playback.
 - **Default: no library filter active** (show everything). Filter state is
   persisted and restored on startup if the preference enables it (§10).
-- Album-level editing of libraries happens in the album context menu / tag
-  editor "Details" area.
+- The tag editor's "Details" tab sets the libraries of the selected tracks. For a
+  whole album, select it by its heading.
 
 ---
 

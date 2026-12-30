@@ -13,11 +13,11 @@ use gpui::{
     div, img, list, px, rgb,
 };
 
-use super::RootView;
 use super::drag::{DraggedPlaylist, DraggedTracks, Ghost};
 use super::keys::{Confirm, Dismiss};
 use super::text_input::TextInput;
 use super::widgets::check_box;
+use super::{RootView, Source};
 use crate::theme::Theme;
 
 /// Width of the left sidebar (and of the bottom-left art panel slot).
@@ -71,7 +71,9 @@ fn build_album_rows(facets: Vec<AlbumFacet>, total: usize) -> Vec<FacetRow> {
 /// The playlist section's contents.
 pub(super) struct Playlists<'a> {
     pub list: &'a [Playlist],
-    pub open: Option<i64>,
+    pub open: Source,
+    /// Tracks in the queue.
+    pub queued: usize,
     pub renaming: Option<(i64, Entity<TextInput>)>,
     /// Where a dragged playlist would land: next to which one, and if below.
     pub drop_line: Option<(i64, bool)>,
@@ -132,8 +134,8 @@ impl Sidebar {
         cx: &mut Context<RootView>,
     ) -> impl IntoElement {
         let weak = cx.entity().downgrade();
-        // While a playlist is shown, the library filter is not in effect.
-        let active = playlists.open.is_none();
+        // While a playlist or the queue is shown, the library filter is not in effect.
+        let active = playlists.open == Source::Library;
 
         div()
             .flex()
@@ -254,14 +256,43 @@ fn library_row(
     }
 }
 
-/// List of playlists with a button to add one. Clicking a row shows that
-/// playlist, clicking it again goes back to the library.
+/// The queue. Tracks can be dropped on it.
+fn render_queue_row(theme: &Theme, playlists: &Playlists, cx: &mut Context<RootView>) -> Div {
+    let mut row = div()
+        .id("queue-row")
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(theme.row_height))
+        .px(px(SECTION_PADDING))
+        .gap(px(ROW_GAP))
+        .child(div().flex_1().child("Queue"))
+        .child(div().opacity(0.65).child(playlists.queued.to_string()));
+    row = if playlists.open == Source::Queue {
+        row.bg(rgb(theme.selection.value()))
+    } else {
+        let hover = rgb(theme.hover.value());
+        row.hover(move |style| style.bg(hover))
+    };
+    let target = rgb(theme.selection.value());
+    div().flex_none().bg(rgb(theme.list_bg.value())).child(
+        row.drag_over::<DraggedTracks>(move |style, _, _, _| style.bg(target))
+            .on_drop(cx.listener(|root, _: &DraggedTracks, _, cx| root.drop_on_queue(cx)))
+            .on_click(
+                cx.listener(|root, _: &ClickEvent, _, cx| root.toggle_source(Source::Queue, cx)),
+            ),
+    )
+}
+
+/// The queue and the playlists, with a button to add one. Clicking a row shows
+/// that list, clicking it again goes back to the library.
 fn render_playlists(
     theme: &Theme,
     playlists: Playlists,
     cx: &mut Context<RootView>,
 ) -> impl IntoElement {
     let hover = rgb(theme.hover.value());
+    let queue = render_queue_row(theme, &playlists, cx);
     let mut rows = div()
         .id("playlists")
         .flex()
@@ -306,7 +337,7 @@ fn render_playlists(
         if playlist.kind == PlaylistKind::Dynamic {
             row = row.child(div().flex_none().opacity(0.65).child("auto"));
         }
-        row = if playlists.open == Some(id) {
+        row = if playlists.open == Source::Playlist(id) {
             row.bg(rgb(theme.selection.value()))
         } else {
             row.hover(move |style| style.bg(hover))
@@ -347,9 +378,9 @@ fn render_playlists(
                 root.drop_playlist(dragged.0, cx)
             }));
         rows = rows.child(
-            row.on_click(
-                cx.listener(move |root, _: &ClickEvent, _, cx| root.toggle_playlist(id, cx)),
-            )
+            row.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.toggle_source(Source::Playlist(id), cx)
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |root, event: &MouseDownEvent, _, cx| {
@@ -380,6 +411,7 @@ fn render_playlists(
                 .justify_between()
                 .child(add),
         )
+        .child(queue)
         .child(rows)
 }
 

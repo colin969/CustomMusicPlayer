@@ -125,7 +125,8 @@ fn filler_height(track_count: usize, row_height: f32) -> f32 {
 
 /// Flattens query rows into album group headers followed by their track rows.
 /// Input is ordered by album, so groups are formed from consecutive rows.
-fn build_rows(tracks: &[TrackRow]) -> Vec<TableRow> {
+/// Without `by_album` there are only track rows.
+fn build_rows(tracks: &[TrackRow], by_album: bool) -> Vec<TableRow> {
     let mut rows = Vec::new();
     let mut current_group: Option<(Option<i64>, String, String)> = None;
     let mut group_ix = 0;
@@ -137,7 +138,7 @@ fn build_rows(tracks: &[TrackRow]) -> Vec<TableRow> {
             track.album_title.clone(),
             track.album_artists.clone(),
         );
-        if current_group.as_ref() != Some(&key) {
+        if by_album && current_group.as_ref() != Some(&key) {
             if let Some(art) = art.take() {
                 rows.push(TableRow::Filler {
                     art,
@@ -178,7 +179,7 @@ fn build_rows(tracks: &[TrackRow]) -> Vec<TableRow> {
         });
         group_ix += 1;
     }
-    if let Some(art) = art {
+    if let Some(art) = art.filter(|_| by_album) {
         rows.push(TableRow::Filler {
             art,
             track_count: group_ix,
@@ -250,8 +251,14 @@ pub(super) struct RowContext {
     pub drop_line: Option<DropLine>,
 }
 
+/// Width of the album art column, if there is one.
+fn art_column(by_album: bool) -> f32 {
+    if by_album { ART_COLUMN } else { 0.0 }
+}
+
 fn render_row(
     ctx: &RowContext,
+    by_album: bool,
     ix: usize,
     row: &TableRow,
     window: &mut Window,
@@ -355,16 +362,17 @@ fn render_row(
                 .child(cell(theme, year.clone(), COL_YEAR))
                 .child(cell(theme, bitrate.clone(), COL_BITRATE))
                 .child(cell(theme, length.clone(), COL_LENGTH));
+            let art = by_album.then(|| slice(art, *group_ix as f32 * theme.row_height));
             let mut line = line
                 .relative()
                 .h(px(theme.row_height))
                 .pr(px(SCROLLBAR_GUTTER))
-                .child(slice(art, *group_ix as f32 * theme.row_height))
+                .children(art)
                 .child(cells);
             if let Some(drop) = ctx.drop_line.filter(|drop| drop.row == ix) {
                 let mark = div()
                     .absolute()
-                    .left(px(ART_COLUMN))
+                    .left(px(art_column(by_album)))
                     .right(px(SCROLLBAR_GUTTER))
                     .h(px(2.0))
                     .bg(rgb(theme.accent.value()));
@@ -387,6 +395,8 @@ fn render_row(
 /// the virtualized list's scroll/measurement state.
 pub struct TrackTable {
     rows: Rc<Vec<TableRow>>,
+    /// Tracks are shown under album headings with art, not one by one.
+    by_album: bool,
     list_state: ListState,
 }
 
@@ -394,15 +404,17 @@ impl TrackTable {
     pub fn new() -> Self {
         Self {
             rows: Rc::new(Vec::new()),
+            by_album: true,
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
         }
     }
 
     /// Rebuilds the grouped row model. `keep_scroll` if the same list is shown
     /// again after a change.
-    pub fn set_tracks(&mut self, tracks: &[TrackRow], keep_scroll: bool) {
+    pub fn set_tracks(&mut self, tracks: &[TrackRow], by_album: bool, keep_scroll: bool) {
         let top = self.list_state.logical_scroll_top();
-        self.rows = Rc::new(build_rows(tracks));
+        self.by_album = by_album;
+        self.rows = Rc::new(build_rows(tracks, by_album));
         self.list_state.reset(self.rows.len());
         if keep_scroll && top.item_ix < self.rows.len() {
             self.list_state.scroll_to(top);
@@ -442,8 +454,12 @@ impl TrackTable {
                 TableRow::Filler { .. } => after(row.checked_sub(1)?),
             };
         }
-        // Below everything. The last row is always filler.
-        after(self.rows.len().checked_sub(2)?)
+        // Below everything. The last row of an album is filler.
+        after(
+            self.rows
+                .len()
+                .checked_sub(1 + usize::from(self.by_album))?,
+        )
     }
 
     /// Scrolls a little if `pointer` is near the upper or lower edge.
@@ -481,7 +497,7 @@ impl TrackTable {
         }
         self.list_state.scroll_to_reveal_item(row);
         // With its album heading.
-        if matches!(self.rows[row], TableRow::Track { group_ix: 0, .. }) {
+        if self.by_album && matches!(self.rows[row], TableRow::Track { group_ix: 0, .. }) {
             self.list_state.scroll_to_reveal_item(row - 1);
         }
     }
@@ -542,7 +558,7 @@ impl TrackTable {
             .text_color(rgb(theme.text.value()))
             .text_size(px(theme.base_font_size))
             .pr(px(SCROLLBAR_GUTTER))
-            .child(div().flex_none().w(px(ART_COLUMN)))
+            .child(div().flex_none().w(px(art_column(self.by_album))))
             .child(header_cell(theme, "Artist", COL_ARTIST))
             .child(header_cell(theme, "#", COL_NUMBER))
             .child(header_cell(theme, "Title", COL_TITLE))
@@ -564,6 +580,7 @@ impl TrackTable {
                 .child(empty)
         } else {
             let rows = self.rows.clone();
+            let by_album = self.by_album;
             let mut body = div()
                 .relative()
                 .flex()
@@ -573,7 +590,7 @@ impl TrackTable {
                 .child(
                     list(self.list_state.clone(), move |ix, window, cx| {
                         match rows.get(ix) {
-                            Some(row) => render_row(&ctx, ix, row, window, cx),
+                            Some(row) => render_row(&ctx, by_album, ix, row, window, cx),
                             None => div().into_any_element(),
                         }
                     })
@@ -667,7 +684,7 @@ mod tests {
             sample_track(2, 10, "Album A", "Artist A", Some(2)),
             sample_track(3, 11, "Album B", "Artist B", Some(1)),
         ];
-        let rows = build_rows(&tracks);
+        let rows = build_rows(&tracks, true);
         assert_eq!(rows.len(), 7);
         assert!(
             matches!(&rows[0], TableRow::Group { heading, .. } if heading == "Album Artist / Album A")
@@ -684,9 +701,20 @@ mod tests {
     }
 
     #[test]
+    fn a_flat_list_has_only_track_rows() {
+        let tracks = vec![
+            sample_track(1, 10, "Album A", "Artist A", Some(1)),
+            sample_track(2, 11, "Album B", "Artist B", Some(1)),
+        ];
+        let rows = build_rows(&tracks, false);
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[1], TableRow::Track { index: 1, album, .. } if album == "Album B"));
+    }
+
+    #[test]
     fn track_rows_carry_the_seven_columns() {
         let tracks = vec![sample_track(1, 10, "Album A", "Artist A", Some(3))];
-        let rows = build_rows(&tracks);
+        let rows = build_rows(&tracks, true);
         let TableRow::Track {
             artist,
             number,
@@ -718,7 +746,7 @@ mod tests {
     #[test]
     fn artist_falls_back_to_album_artists() {
         let tracks = vec![sample_track(1, 10, "Album A", "", Some(1))];
-        let rows = build_rows(&tracks);
+        let rows = build_rows(&tracks, true);
         assert!(matches!(&rows[1], TableRow::Track { artist, .. } if artist == "Album Artist"));
     }
 

@@ -157,6 +157,17 @@ pub struct Services {
     pub open_output: OpenOutput,
 }
 
+/// What the table shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    /// The library, filtered.
+    #[default]
+    Library,
+    /// What plays next.
+    Queue,
+    Playlist(i64),
+}
+
 /// The root window view: holds the database, theme and active filter.
 pub struct RootView {
     db: Db,
@@ -170,15 +181,16 @@ pub struct RootView {
     anchor: Option<i64>,
     /// The other end of a Shift selection, which the keyboard moves.
     lead: Option<i64>,
-    /// Playlist and filter the table shows, to notice when they change.
-    shown: Option<(Option<i64>, FilterState)>,
+    /// Source and filter the table shows, to notice when they change.
+    shown: Option<(Source, FilterState)>,
+    /// Revision of the queue the table shows, if it does.
+    shown_queue: u64,
     dragging: Drag,
     undo_steps: Vec<Step>,
     redo_steps: Vec<Step>,
     undoing: bool,
     playlists: Vec<Playlist>,
-    /// Playlist shown in the table instead of the filtered library.
-    open_playlist: Option<i64>,
+    source: Source,
     /// Playlist being renamed in the sidebar.
     renaming: Option<Renaming>,
     popup: Option<Popup>,
@@ -191,8 +203,6 @@ pub struct RootView {
     /// Scan again when the running scan ends, because the folders changed.
     scan_again: bool,
     player: Player,
-    /// Playback still draws from the queue of the last run, not from the view.
-    old_queue: bool,
     art: Entity<ArtCache>,
     focus: FocusHandle,
     seek_bounds: SliderBounds,
@@ -256,12 +266,16 @@ impl RootView {
             anchor: None,
             lead: None,
             shown: None,
+            shown_queue: 0,
             dragging: Drag::default(),
             undo_steps: Vec::new(),
             redo_steps: Vec::new(),
             undoing: false,
             playlists: Vec::new(),
-            open_playlist: config.restore_filter.then_some(state.playlist).flatten(),
+            source: match state.playlist {
+                Some(id) if config.restore_filter => Source::Playlist(id),
+                _ => Source::Library,
+            },
             renaming: None,
             popup: None,
             config,
@@ -271,7 +285,6 @@ impl RootView {
             scanning: None,
             scan_again: false,
             player,
-            old_queue: false,
             art,
             focus,
             seek_bounds: SliderBounds::default(),
@@ -283,16 +296,11 @@ impl RootView {
             open_menu: None,
         };
         view.load_playlists();
-        let open = view.open_playlist;
-        if !view
-            .playlists
-            .iter()
-            .any(|playlist| Some(playlist.id) == open)
-        {
-            view.open_playlist = None;
+        if view.playlist().is_none() {
+            view.source = Source::Library;
         }
-        view.refresh_library();
         view.restore_queue();
+        view.refresh_library();
         view.start_ticking(cx);
         if !view.config.library_roots.is_empty() {
             view.scan(cx);
@@ -303,86 +311,112 @@ impl RootView {
         view
     }
 
-    /// Continues with the queue of the last run, paused at its current track.
+    /// Continues with the queue of the last run. If something was playing, it
+    /// waits, paused at its start.
     fn restore_queue(&mut self) {
-        let Some(current) = self.saved.current else {
+        let saved = &self.saved;
+        let mut ids = saved.queue.clone();
+        ids.extend(saved.current);
+        if ids.is_empty() {
             return;
-        };
-        let queue = self.saved.queue.clone();
-        let (current, tracks) = match (
-            query::tracks_by_ids(&self.db, &[current]),
-            query::tracks_by_ids(&self.db, &queue),
-        ) {
-            (Ok(mut current), Ok(tracks)) => (current.pop(), tracks),
-            (Err(err), _) | (_, Err(err)) => {
+        }
+        let mut tracks = match query::tracks_by_ids(&self.db, &ids) {
+            Ok(tracks) => tracks,
+            Err(err) => {
                 self.status = format!("Query failed: {err}").into();
                 return;
             }
         };
-        // Deleted since.
-        let Some(current) = current else { return };
+        let current = tracks.iter().find(|track| Some(track.id) == saved.current);
+        let current = current.cloned();
+        // Without those deleted since.
+        let queued: HashSet<i64> = saved.queue.iter().copied().collect();
+        tracks.retain(|track| queued.contains(&track.id));
         let left: HashSet<i64> = tracks.iter().map(|track| track.id).collect();
-        let shown: HashSet<i64> = self.tracks.iter().map(|track| track.id).collect();
-        self.old_queue = left != shown;
-        let mut pool = if self.old_queue {
-            Rc::new(tracks)
-        } else {
-            self.tracks.clone()
-        };
-        let order: Vec<i64> = if self.player.shuffle() {
-            queue.into_iter().filter(|id| left.contains(id)).collect()
-        } else {
-            if self.old_queue {
-                sort_like(Rc::<Vec<_>>::make_mut(&mut pool), &queue);
-            }
-            pool.iter().map(|track| track.id).collect()
-        };
-        self.player.restore(pool, order, current);
+        let mut order = saved.queue.clone();
+        order.retain(|id| left.contains(id));
+        if !saved.shuffle {
+            sort_like(&mut tracks, &order);
+        } else if !saved.unshuffled.is_empty() {
+            sort_like(&mut tracks, &saved.unshuffled);
+        }
+        self.player.restore(tracks, order, current);
     }
 
-    /// Gives the player what the table shows, or with `same_view` updates what
-    /// it has.
-    fn refresh_pool(&mut self, same_view: bool) {
-        if !same_view {
-            self.old_queue = false;
-            self.player.set_pool(self.tracks.clone());
-        } else if self.old_queue {
-            let ids: Vec<i64> = self.player.pool().iter().map(|track| track.id).collect();
+    /// Takes changes to the library over into the queue.
+    fn refresh_queue(&mut self) {
+        let mut ids: HashSet<i64> = self.player.queue().iter().copied().collect();
+        ids.extend(self.player.current().map(|track| track.id));
+        // Those in the table are up to date already.
+        let mut tracks: Vec<TrackRow> = match self.source {
+            Source::Queue => Vec::new(),
+            _ => self
+                .tracks
+                .iter()
+                .filter(|t| ids.remove(&t.id))
+                .cloned()
+                .collect(),
+        };
+        if !ids.is_empty() {
+            let ids: Vec<i64> = ids.into_iter().collect();
             match query::tracks_by_ids(&self.db, &ids) {
-                Ok(mut tracks) => {
-                    sort_like(&mut tracks, &ids);
-                    self.player.update_pool(Rc::new(tracks));
+                Ok(others) => tracks.extend(others),
+                Err(err) => {
+                    self.status = format!("Query failed: {err}").into();
+                    return;
                 }
-                Err(err) => self.status = format!("Query failed: {err}").into(),
             }
-        } else {
-            self.player.update_pool(self.tracks.clone());
         }
+        self.player.update(tracks);
     }
 
-    /// From now on playback follows the table.
-    fn leave_old_queue(&mut self) {
-        if std::mem::take(&mut self.old_queue) {
-            self.player.set_pool(self.tracks.clone());
-        }
-    }
-
+    /// Skips to a track in the queue. Elsewhere, replaces the queue with what
+    /// the table shows and starts there.
     fn play_track(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.leave_old_queue();
-        self.control(|player| player.play_track(id), cx);
+        let tracks = self.tracks.clone();
+        match self.source {
+            Source::Queue => self.control(|player| player.skip_to(id), cx),
+            _ => self.control(|player| player.play_all(tracks, Some(id)), cx),
+        }
     }
 
-    /// Play or play/pause button.
-    fn play_button(
-        &mut self,
-        command: impl FnOnce(&mut Player, Option<i64>),
-        cx: &mut Context<Self>,
-    ) {
-        if self.player.state() == PlaybackState::Stopped {
-            self.leave_old_queue();
+    /// Replaces the queue with the selected tracks if there are several.
+    /// Otherwise like [`Self::play_track`].
+    fn play_selected(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.source == Source::Queue || self.selected.len() < 2 {
+            return self.play_track(id, cx);
         }
-        let selected = self.anchor;
-        self.control(|player| command(player, selected), cx);
+        let tracks = Rc::new(self.selection());
+        self.control(|player| player.play_all(tracks, None), cx);
+    }
+
+    /// Play or play/pause button. With an empty queue it starts what the table
+    /// shows, at the selected track.
+    fn play_button(&mut self, command: impl FnOnce(&mut Player), cx: &mut Context<Self>) {
+        if self.player.state() == PlaybackState::Stopped && self.player.queue().is_empty() {
+            let (tracks, selected) = (self.tracks.clone(), self.anchor);
+            self.control(|player| player.play_all(tracks, selected), cx);
+        } else {
+            self.control(command, cx);
+        }
+    }
+
+    /// Adds the tracks to the end of the queue.
+    fn add_to_queue(&mut self, ids: &[i64], cx: &mut Context<Self>) {
+        let mut tracks = match query::tracks_by_ids(&self.db, ids) {
+            Ok(tracks) => tracks,
+            Err(err) => {
+                self.status = format!("Query failed: {err}").into();
+                return;
+            }
+        };
+        sort_like(&mut tracks, ids);
+        self.status = match tracks.as_slice() {
+            [track] => format!("Added “{}” to the queue", track.title),
+            _ => format!("Added {} tracks to the queue", tracks.len()),
+        }
+        .into();
+        self.control(|player| player.add(tracks), cx);
     }
 
     /// Looks for albums that were split up by their album artists and offers to
@@ -510,9 +544,14 @@ impl RootView {
     }
 
     fn refresh_library(&mut self) {
+        if self.source == Source::Queue {
+            self.refresh_queue();
+            self.refresh_all();
+            return;
+        }
         self.refresh_all();
         // The artist or album may be gone, e.g. renamed in the tag editor.
-        if self.open_playlist.is_none()
+        if self.source == Source::Library
             && self.tracks.is_empty()
             && (self.filter.artist_id.is_some() || self.filter.album_id.is_some())
         {
@@ -520,6 +559,7 @@ impl RootView {
             self.filter.album_id = None;
             self.refresh_all();
         }
+        self.refresh_queue();
     }
 
     pub fn config(&self) -> &Config {
@@ -636,6 +676,10 @@ impl RootView {
         &self.status
     }
 
+    pub fn source(&self) -> Source {
+        self.source
+    }
+
     pub fn playlists(&self) -> &[Playlist] {
         &self.playlists
     }
@@ -672,9 +716,17 @@ impl RootView {
             shuffle: self.player.shuffle(),
             repeat: self.player.repeat(),
             filter: self.filter.clone(),
-            playlist: self.open_playlist,
+            playlist: match self.source {
+                Source::Playlist(id) => Some(id),
+                _ => None,
+            },
             current: self.player.current().map(|track| track.id),
             queue: self.player.queue().to_vec(),
+            unshuffled: if self.player.shuffle() {
+                self.player.unshuffled().collect()
+            } else {
+                Vec::new()
+            },
         };
         if self.drag.is_none() && state != self.saved {
             self.saved = state.clone();
@@ -696,6 +748,9 @@ impl RootView {
         command(&mut self.player);
         if let Some(error) = self.player.take_error() {
             self.status = format!("Playback: {error}").into();
+        }
+        if self.source == Source::Queue && self.player.revision() != self.shown_queue {
+            self.refresh_tracks();
         }
         cx.notify();
     }
@@ -778,21 +833,26 @@ impl RootView {
         cx.notify();
     }
 
-    /// Removes the selected tracks from the open playlist and selects the one
-    /// that takes their place.
-    fn remove_selected(&mut self) -> anyhow::Result<()> {
-        let Some(playlist) = self.manual_playlist() else {
-            return Ok(());
-        };
-        if self.selected.is_empty() {
+    /// Removes the selected tracks from the queue or the open playlist and
+    /// selects the one that takes their place.
+    fn remove_selected(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        if self.selected.is_empty() || !self.can_arrange() {
             return Ok(());
         }
-        for id in self.selected_ids() {
-            playlists::remove_track(&self.db, playlist.id, id)?;
+        let ids = self.selected_ids();
+        // As shown before the removal.
+        let tracks = self.tracks.clone();
+        let removed = self.selected.clone();
+        if self.source == Source::Queue {
+            self.control(|player| player.remove(&ids), cx);
+        } else if let Some(playlist) = self.manual_playlist() {
+            for id in ids {
+                playlists::remove_track(&self.db, playlist.id, id)?;
+            }
         }
-        let selected = |track: &&TrackRow| self.selected.contains(&track.id);
-        let first = self.tracks.iter().position(|track| selected(&track));
-        let (before, after) = self.tracks.split_at(first.unwrap_or(0));
+        let selected = |track: &&TrackRow| removed.contains(&track.id);
+        let first = tracks.iter().position(|track| selected(&track));
+        let (before, after) = tracks.split_at(first.unwrap_or(0));
         let next = after.iter().find(|track| !selected(track));
         if let Some(id) = next.or(before.last()).map(|track| track.id) {
             self.select_only(id);
@@ -913,20 +973,21 @@ impl RootView {
         if !self.selected.contains(&id) {
             self.select_only(id);
         }
-        let mut entries = vec![
-            Entry::new("Play", Choice::PlayTrack(id)),
-            Entry::new("Edit Tags…", Choice::EditTags),
-            Entry::Separator,
-        ];
+        let mut entries = vec![Entry::new("Play", Choice::Play(id))];
+        if self.source != Source::Queue {
+            entries.push(Entry::new("Add to Queue", Choice::AddToQueue));
+        }
+        entries.extend([Entry::new("Edit Tags…", Choice::EditTags), Entry::Separator]);
         let open = self.manual_playlist();
-        if let Some(playlist) = open {
+        if self.can_arrange() {
+            let remove = match open {
+                Some(playlist) => format!("Remove from “{}”", playlist.name),
+                None => "Remove from Queue".into(),
+            };
             entries.extend([
                 Entry::new("Move Up", Choice::MoveUp),
                 Entry::new("Move Down", Choice::MoveDown),
-                Entry::new(
-                    format!("Remove from “{}”", playlist.name),
-                    Choice::RemoveFromPlaylist,
-                ),
+                Entry::new(remove, Choice::Remove),
                 Entry::Separator,
             ]);
         }
@@ -967,8 +1028,12 @@ impl RootView {
         let at = self.popup.take().map(|popup| popup.at).unwrap_or_default();
         cx.notify();
         let result = match choice {
-            Choice::PlayTrack(id) => {
-                self.play_track(id, cx);
+            Choice::Play(id) => {
+                self.play_selected(id, cx);
+                Ok(())
+            }
+            Choice::AddToQueue => {
+                self.add_to_queue(&self.selected_ids(), cx);
                 Ok(())
             }
             Choice::EditTags => {
@@ -987,9 +1052,9 @@ impl RootView {
                 self.add_to_playlist(id, &self.selected_ids());
                 Ok(())
             }
-            Choice::RemoveFromPlaylist => self.remove_selected(),
-            Choice::MoveUp => self.move_selected(true),
-            Choice::MoveDown => self.move_selected(false),
+            Choice::Remove => self.remove_selected(cx),
+            Choice::MoveUp => self.move_selected(true, cx),
+            Choice::MoveDown => self.move_selected(false, cx),
             Choice::NewPlaylist => playlists::create_manual(&self.db, "New playlist")
                 .map(|id| self.rename_playlist(id, window, cx)),
             Choice::NewPlaylistFromFilter => {
@@ -1013,8 +1078,8 @@ impl RootView {
                 return;
             }
             Choice::DeletePlaylist(id) => {
-                if self.open_playlist == Some(id) {
-                    self.open_playlist = None;
+                if self.source == Source::Playlist(id) {
+                    self.source = Source::Library;
                 }
                 playlists::delete(&self.db, id)
             }
@@ -1025,7 +1090,7 @@ impl RootView {
         }
         if !matches!(
             choice,
-            Choice::PlayTrack(_) | Choice::EditTags | Choice::Cancel
+            Choice::Play(_) | Choice::AddToQueue | Choice::EditTags | Choice::Cancel
         ) {
             self.refresh_playlists();
         }
@@ -1035,18 +1100,36 @@ impl RootView {
         self.selection().iter().map(|track| track.id).collect()
     }
 
-    /// The open playlist, if its members can be changed by hand.
-    fn manual_playlist(&self) -> Option<&Playlist> {
-        self.playlists.iter().find(|playlist| {
-            Some(playlist.id) == self.open_playlist && playlist.kind == PlaylistKind::Manual
-        })
+    /// The open playlist.
+    fn playlist(&self) -> Option<&Playlist> {
+        let mut playlists = self.playlists.iter();
+        playlists.find(|playlist| Source::Playlist(playlist.id) == self.source)
     }
 
-    /// Moves the selected tracks of the open playlist by one place.
-    fn move_selected(&mut self, up: bool) -> anyhow::Result<()> {
-        let Some(playlist) = self.manual_playlist() else {
-            return Ok(());
-        };
+    /// The open playlist, if its members can be changed by hand.
+    fn manual_playlist(&self) -> Option<&Playlist> {
+        self.playlist()
+            .filter(|playlist| playlist.kind == PlaylistKind::Manual)
+    }
+
+    /// Whether the tracks shown can be reordered and removed. Those are
+    /// listed one by one, not under their albums.
+    fn can_arrange(&self) -> bool {
+        self.source == Source::Queue || self.manual_playlist().is_some()
+    }
+
+    /// Gives the tracks shown a new order.
+    fn arrange(&mut self, order: Vec<i64>, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        if self.source == Source::Queue {
+            self.control(|player| player.reorder(order), cx);
+        } else if let Some(playlist) = self.manual_playlist() {
+            playlists::set_order(&self.db, playlist.id, &order)?;
+        }
+        Ok(())
+    }
+
+    /// Moves the selected tracks of the queue or open playlist by one place.
+    fn move_selected(&mut self, up: bool, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let mut order: Vec<i64> = self.tracks.iter().map(|track| track.id).collect();
         if !up {
             order.reverse();
@@ -1060,22 +1143,33 @@ impl RootView {
         if !up {
             order.reverse();
         }
-        playlists::set_order(&self.db, playlist.id, &order)
+        self.arrange(order, cx)
     }
 
-    /// Shows a playlist, or the library again if it is already shown.
-    fn toggle_playlist(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.open_playlist = (self.open_playlist != Some(id)).then_some(id);
+    /// Shows a playlist or the queue, or the library again if that is already
+    /// shown.
+    fn toggle_source(&mut self, source: Source, cx: &mut Context<Self>) {
+        self.source = if self.source == source {
+            Source::Library
+        } else {
+            source
+        };
         self.selected = Rc::default();
         self.anchor = None;
         self.lead = None;
         self.refresh_all();
+        if self.source == Source::Queue
+            && let Some(current) = self.player.current()
+            && let Some(ix) = self.tracks.iter().position(|t| t.id == current.id)
+        {
+            self.track_table.reveal(ix);
+        }
         cx.notify();
     }
 
     fn refresh_playlists(&mut self) {
         self.load_playlists();
-        if self.open_playlist.is_some() || self.tracks.is_empty() {
+        if self.source != Source::Library || self.tracks.is_empty() {
             self.refresh_tracks();
         }
     }
@@ -1165,7 +1259,7 @@ impl RootView {
     /// both facet lists, and notifies the window to re-render.
     pub fn apply_filter(&mut self, update: impl FnOnce(&mut FilterState), cx: &mut Context<Self>) {
         update(&mut self.filter);
-        self.open_playlist = None;
+        self.source = Source::Library;
         self.refresh_all();
         cx.notify();
     }
@@ -1177,16 +1271,16 @@ impl RootView {
     }
 
     fn refresh_tracks(&mut self) {
-        let playlist = self
-            .playlists
-            .iter()
-            .find(|playlist| Some(playlist.id) == self.open_playlist);
-        let tracks = match playlist {
-            Some(playlist) => playlists::tracks_of(&self.db, playlist),
-            None => query::tracks(&self.db, &self.filter),
+        let tracks = match (self.source, self.playlist()) {
+            (Source::Queue, _) => {
+                self.shown_queue = self.player.revision();
+                Ok(self.player.queued_tracks())
+            }
+            (_, Some(playlist)) => playlists::tracks_of(&self.db, playlist).map(Rc::new),
+            (_, None) => query::tracks(&self.db, &self.filter).map(Rc::new),
         };
         match tracks {
-            Ok(tracks) => self.tracks = Rc::new(tracks),
+            Ok(tracks) => self.tracks = tracks,
             Err(err) => {
                 self.tracks = Rc::new(Vec::new());
                 self.status = format!("Query failed: {err}").into();
@@ -1198,17 +1292,18 @@ impl RootView {
         }
         self.anchor = self.anchor.filter(|id| shown.contains(id));
         self.lead = self.lead.filter(|id| shown.contains(id));
-        let showing = Some((self.open_playlist, self.filter.clone()));
+        let showing = Some((self.source, self.filter.clone()));
         let same_view = showing == self.shown;
-        self.track_table.set_tracks(&self.tracks, same_view);
+        let by_album = !self.can_arrange();
+        self.track_table
+            .set_tracks(&self.tracks, by_album, same_view);
         self.shown = showing;
-        self.refresh_pool(same_view);
         let total = self.tracks.iter().filter_map(|track| track.duration_ms);
         self.total = Duration::from_millis(total.map(|ms| ms.max(0) as u64).sum());
     }
 
     fn refresh_facets(&mut self) {
-        let artist_total = if self.open_playlist.is_none() && self.filter.artist_id.is_none() {
+        let artist_total = if self.source == Source::Library && self.filter.artist_id.is_none() {
             self.tracks.len()
         } else {
             let mut filter = self.filter.clone();
@@ -1221,7 +1316,7 @@ impl RootView {
                 }
             }
         };
-        let album_total = if self.open_playlist.is_none() && self.filter.album_id.is_none() {
+        let album_total = if self.source == Source::Library && self.filter.album_id.is_none() {
             self.tracks.len()
         } else {
             let mut filter = self.filter.clone();
@@ -1278,7 +1373,7 @@ impl Render for RootView {
             art: self.art.clone(),
             selected: self.selected.clone(),
             playing: self.player.current().map(|track| track.id),
-            reorder: self.manual_playlist().is_some(),
+            reorder: self.can_arrange(),
             drop_line: self.dragging.line.filter(|_| cx.has_active_drag()),
         };
         let status = status_bar::Status {
@@ -1295,7 +1390,8 @@ impl Render for RootView {
         let sidebar = (!self.sidebar_hidden).then(|| {
             let playlists = sidebar::Playlists {
                 list: &self.playlists,
-                open: self.open_playlist,
+                open: self.source,
+                queued: self.player.queue().len(),
                 renaming: self
                     .renaming
                     .as_ref()
@@ -1306,7 +1402,9 @@ impl Render for RootView {
                 .render(&theme, &self.filter, playlists, cover, cx)
                 .into_any_element()
         });
-        let empty = if self.open_playlist.is_some() {
+        let empty = if self.source == Source::Queue {
+            "The queue is empty. Play something, or right-click tracks and choose Add to Queue"
+        } else if self.source != Source::Library {
             "This playlist is empty"
         } else if self.scanning.is_some() {
             "Scanning…"
@@ -1349,11 +1447,11 @@ impl Render for RootView {
                 }))
                 .on_action(cx.listener(|view, _: &keys::PlaySelected, _, cx| {
                     if let Some(id) = view.lead {
-                        view.play_track(id, cx)
+                        view.play_selected(id, cx)
                     }
                 }))
                 .on_action(cx.listener(|view, _: &keys::RemoveSelected, _, cx| {
-                    if let Err(err) = view.remove_selected() {
+                    if let Err(err) = view.remove_selected(cx) {
                         view.status = format!("{err:#}").into();
                     }
                     view.refresh_playlists();
@@ -1426,7 +1524,7 @@ impl Render for RootView {
                 .on_action(cx.listener(|view, _: &menu::Pause, _, cx| {
                     // Like the hardware button: a second press resumes.
                     if view.player.state() != PlaybackState::Stopped {
-                        view.control(|player| player.toggle(None), cx)
+                        view.control(Player::toggle, cx)
                     }
                 }))
                 .on_action(

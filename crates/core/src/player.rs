@@ -1,7 +1,7 @@
 //! Transport logic: connects the queue (what plays next) to an audio output.
 //! Has no UI and can run on a fake [`Output`], so it is testable in silence.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
@@ -70,14 +70,17 @@ pub struct Player {
     open: OpenOutput,
     /// Opened on first play, so the app starts without an audio device.
     output: Option<Box<dyn Output>>,
-    /// The tracks playback draws from: the current filter's result.
+    /// The queued tracks in the order they go back to without shuffle.
     pool: Rc<Vec<TrackRow>>,
+    /// The same tracks in play order.
     queue: PlaybackQueue,
+    /// Counts changes to the queued tracks and their order.
+    revision: u64,
     current: Option<TrackRow>,
     /// Already handed to the output to follow `current` without a gap.
     preloaded: Option<TrackRow>,
-    /// `current` is not in the queue (the filter changed under it), so the
-    /// next track is the queue's first rather than its second.
+    /// `current` was taken out of the queue, so the next track is the one at
+    /// the cursor rather than the one after it.
     detached: bool,
     state: PlaybackState,
     /// Where `current` starts once there is an output, after a restart.
@@ -96,6 +99,7 @@ impl Player {
             output: None,
             pool: Rc::new(Vec::new()),
             queue: PlaybackQueue::new(Vec::new()),
+            revision: 0,
             current: None,
             preloaded: None,
             detached: false,
@@ -147,84 +151,154 @@ impl Player {
         duration_of(self.current.as_ref())
     }
 
-    /// Replaces the tracks playback draws from. The current track plays on.
-    pub fn set_pool(&mut self, pool: Rc<Vec<TrackRow>>) {
-        // Its tags may have been edited.
-        if let Some(current) = &mut self.current
-            && let Some(track) = pool.iter().find(|track| track.id == current.id)
-        {
-            *current = track.clone();
+    /// Replaces the queue and starts it at the track `first`, or else at the
+    /// first one, which is a random one with shuffle on.
+    pub fn play_all(&mut self, tracks: Rc<Vec<TrackRow>>, first: Option<i64>) {
+        if tracks.is_empty() {
+            return;
         }
-        self.pool = pool;
-        self.rebuild_queue();
+        let first = first.and_then(|id| tracks.iter().find(|t| t.id == id).cloned());
+        self.pool = tracks;
+        self.preloaded = None;
+        self.current = first;
+        self.rebuild_order();
+        match self.current.clone() {
+            Some(track) => self.start_or_stop(track),
+            None => self.start_queue(),
+        }
     }
 
-    /// Like [`Self::set_pool`], for the same view after the library changed: a
-    /// shuffled order stays, and new tracks are mixed in after the cursor.
-    pub fn update_pool(&mut self, pool: Rc<Vec<TrackRow>>) {
+    /// Jumps to a queued track.
+    pub fn skip_to(&mut self, track_id: i64) {
+        if let Some(track) = self.track(track_id) {
+            self.detached = !self.queue.select(track_id);
+            self.start_or_stop(track);
+        }
+    }
+
+    /// Puts tracks at the end of the queue. A track is only in it once: one
+    /// that was already waiting moves to the end.
+    pub fn add(&mut self, tracks: Vec<TrackRow>) {
+        let queued: HashSet<i64> = self.queue.order().iter().copied().collect();
+        let playing = [&self.current, &self.preloaded];
+        let playing = playing.map(|track| track.as_ref().map(|track| track.id));
+        let mut seen = HashSet::new();
+        let tracks: Vec<TrackRow> = tracks
+            .into_iter()
+            .filter(|track| !(playing.contains(&Some(track.id)) && queued.contains(&track.id)))
+            .filter(|track| seen.insert(track.id))
+            .collect();
+        let ids: Vec<i64> = tracks.iter().map(|track| track.id).collect();
+        self.remove(&ids);
+        Rc::make_mut(&mut self.pool).extend(tracks);
+        let mut order = self.queue.order().to_vec();
+        order.extend(ids);
+        self.change_order(order);
+    }
+
+    /// Takes tracks out of the queue. The current one plays on until its end.
+    pub fn remove(&mut self, track_ids: &[i64]) {
+        let gone: HashSet<i64> = track_ids.iter().copied().collect();
+        if !self.queue.order().iter().any(|id| gone.contains(id)) {
+            return;
+        }
+        Rc::make_mut(&mut self.pool).retain(|track| !gone.contains(&track.id));
+        let mut order = self.queue.order().to_vec();
+        order.retain(|id| !gone.contains(id));
+        self.change_order(order);
+    }
+
+    /// Changes the play order. `order` has the ids of all queued tracks.
+    pub fn reorder(&mut self, order: Vec<i64>) {
         if !self.shuffle {
-            return self.set_pool(pool);
+            let position: HashMap<i64, usize> = order.iter().copied().zip(0..).collect();
+            Rc::make_mut(&mut self.pool).sort_by_key(|track| position.get(&track.id).copied());
         }
-        let old = self.queue.clone();
-        self.set_pool(pool);
-        let ids: HashSet<i64> = self.pool.iter().map(|track| track.id).collect();
-        let known: HashSet<i64> = old.order().iter().copied().collect();
-        let cursor = old.cursor().unwrap_or(0);
-        let kept = |id: &&i64| ids.contains(id);
-        let before = old.order().iter().take(cursor).filter(kept).count();
-        let mut order: Vec<i64> = old.order().iter().filter(kept).copied().collect();
-        let at_cursor = old.current().filter(|id| ids.contains(id));
-        let first = before + usize::from(at_cursor.is_some());
-        for track in self.pool.iter().filter(|track| !known.contains(&track.id)) {
-            let ix = first + self.rng.below(order.len() - first + 1);
-            order.insert(ix, track.id);
+        self.change_order(order);
+    }
+
+    /// Takes over changed tags after the library changed. `tracks` are the
+    /// queued tracks and the current one, in any order; those that are not
+    /// there any more leave the queue.
+    pub fn update(&mut self, tracks: Vec<TrackRow>) {
+        let tracks: HashMap<i64, TrackRow> = tracks.into_iter().map(|t| (t.id, t)).collect();
+        for track in [&mut self.current, &mut self.preloaded] {
+            if let Some(track) = track
+                && let Some(new) = tracks.get(&track.id)
+            {
+                *track = new.clone();
+            }
         }
-        let next = order.get(before).copied();
-        self.set_order(order);
-        if let Some(id) = next {
-            self.queue.select(id);
+        let pool = self.pool.iter().filter_map(|t| tracks.get(&t.id).cloned());
+        self.pool = Rc::new(pool.collect());
+        let mut order = self.queue.order().to_vec();
+        order.retain(|id| tracks.contains_key(id));
+        self.change_order(order);
+    }
+
+    fn change_order(&mut self, order: Vec<i64>) {
+        self.revision += 1;
+        let stayed = self.queue.replace(order);
+        // With a preloaded track, the cursor is on that one.
+        if !stayed && self.current.is_some() && self.preloaded.is_none() {
+            self.detached = true;
         }
-        // With a preloaded track the cursor is already on that one.
-        self.detached = match (&self.current, &self.preloaded) {
-            (Some(current), None) => self.queue.current() != Some(current.id),
-            _ => false,
-        };
     }
 
     fn set_order(&mut self, order: Vec<i64>) {
+        self.revision += 1;
         let repeat = self.queue.repeat();
         self.queue = PlaybackQueue::new(order);
         self.queue.set_repeat(repeat);
     }
 
-    /// The play order, empty when stopped.
+    /// Ids of the queued tracks in play order.
     pub fn queue(&self) -> &[i64] {
-        match self.state {
-            PlaybackState::Stopped => &[],
-            _ => self.queue.order(),
+        self.queue.order()
+    }
+
+    /// The order the queue goes back to without shuffle.
+    pub fn unshuffled(&self) -> impl Iterator<Item = i64> {
+        self.pool.iter().map(|track| track.id)
+    }
+
+    /// The queued tracks in play order.
+    pub fn queued_tracks(&self) -> Rc<Vec<TrackRow>> {
+        if self.queue.order().iter().copied().eq(self.unshuffled()) {
+            return self.pool.clone();
         }
+        let tracks: HashMap<i64, &TrackRow> = self.pool.iter().map(|t| (t.id, t)).collect();
+        let order = self.queue.order().iter();
+        Rc::new(
+            order
+                .filter_map(|id| Some((*tracks.get(id)?).clone()))
+                .collect(),
+        )
     }
 
-    /// Goes back to where an earlier run was: `current` is paused at its start.
-    /// The audio device is only opened when it plays.
-    pub fn restore(&mut self, pool: Rc<Vec<TrackRow>>, order: Vec<i64>, current: TrackRow) {
+    /// Changes whenever the queue does.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Goes back to where an earlier run was: `current`, if any, is paused at
+    /// its start. The audio device is only opened when it plays. `tracks` are
+    /// in the order without shuffle.
+    pub fn restore(&mut self, tracks: Vec<TrackRow>, order: Vec<i64>, current: Option<TrackRow>) {
         self.stop();
-        self.pool = pool;
+        self.pool = Rc::new(tracks);
         self.set_order(order);
-        self.detached = !self.queue.select(current.id);
-        self.current = Some(current);
-        self.state = PlaybackState::Paused;
-    }
-
-    /// The tracks playback draws from.
-    pub fn pool(&self) -> &[TrackRow] {
-        &self.pool
+        if let Some(current) = current {
+            self.detached = !self.queue.select(current.id);
+            self.current = Some(current);
+            self.state = PlaybackState::Paused;
+        }
     }
 
     pub fn set_shuffle(&mut self, shuffle: bool) {
         if self.shuffle != shuffle {
             self.shuffle = shuffle;
-            self.rebuild_queue();
+            self.rebuild_order();
         }
     }
 
@@ -243,29 +317,16 @@ impl Player {
         }
     }
 
-    /// Starts the given pool track.
-    pub fn play_track(&mut self, track_id: i64) {
-        let Some(track) = self.pool.iter().find(|t| t.id == track_id).cloned() else {
-            return;
-        };
-        self.current = Some(track.clone());
-        self.rebuild_queue();
-        if let Err(err) = self.start(track) {
-            self.fail(err);
-            self.stop();
-        }
-    }
-
-    /// Play/pause button. When stopped, starts `preferred` or the first track.
-    pub fn toggle(&mut self, preferred: Option<i64>) {
+    /// Play/pause button.
+    pub fn toggle(&mut self) {
         match self.state {
             PlaybackState::Playing => self.pause(),
-            PlaybackState::Paused => self.play(preferred),
-            PlaybackState::Stopped => self.play(preferred),
+            PlaybackState::Paused | PlaybackState::Stopped => self.play(),
         }
     }
 
-    pub fn play(&mut self, preferred: Option<i64>) {
+    /// Resumes, or when stopped starts the queue where it was stopped.
+    pub fn play(&mut self) {
         match self.state {
             PlaybackState::Playing => {}
             PlaybackState::Paused => {
@@ -280,19 +341,17 @@ impl Player {
                     }
                 }
             }
-            PlaybackState::Stopped => {
-                let id = preferred
-                    .filter(|id| self.pool.iter().any(|t| t.id == *id))
-                    .or_else(|| {
-                        // With shuffle on this is a random track.
-                        self.current = None;
-                        self.rebuild_queue();
-                        self.queue.current()
-                    });
-                if let Some(id) = id {
-                    self.play_track(id);
-                }
-            }
+            PlaybackState::Stopped => self.start_queue(),
+        }
+    }
+
+    /// Starts at the cursor, or from the top if the queue had ended.
+    fn start_queue(&mut self) {
+        if self.queue.current().is_none() {
+            self.queue.rewind();
+        }
+        if let Some(track) = self.queue.current().and_then(|id| self.track(id)) {
+            self.start_or_skip(track);
         }
     }
 
@@ -309,10 +368,17 @@ impl Player {
         if let Some(output) = &self.output {
             output.stop();
         }
-        self.preloaded = None;
+        self.unload_next();
+        self.detached = false;
         self.current = None;
         self.start_at = Duration::ZERO;
         self.state = PlaybackState::Stopped;
+    }
+
+    /// Stops because nothing is left to play.
+    fn finish(&mut self) {
+        self.stop();
+        self.queue.end();
     }
 
     pub fn seek(&mut self, position: Duration) {
@@ -343,7 +409,7 @@ impl Player {
         self.queue.set_repeat(mode);
         match track {
             Some(track) => self.start_or_skip(track),
-            None => self.stop(),
+            None => self.finish(),
         }
     }
 
@@ -393,7 +459,7 @@ impl Player {
         if queued == 0 {
             match self.advance() {
                 Some(track) => self.start_or_skip(track),
-                None => self.stop(),
+                None => self.finish(),
             }
             return;
         }
@@ -454,12 +520,24 @@ impl Player {
     }
 
     fn advance(&mut self) -> Option<TrackRow> {
-        let id = if std::mem::take(&mut self.detached) {
-            self.queue.current()
+        let id = if self.detached {
+            if self.queue.current().is_none() && self.queue.repeat() == RepeatMode::All {
+                self.queue.rewind();
+            }
+            let id = self.queue.current();
+            self.detached = id.is_none();
+            id
         } else {
             self.queue.next()
         };
         self.track(id?)
+    }
+
+    fn start_or_stop(&mut self, track: TrackRow) {
+        if let Err(err) = self.start(track) {
+            self.fail(err);
+            self.stop();
+        }
     }
 
     fn start(&mut self, track: TrackRow) -> anyhow::Result<()> {
@@ -496,11 +574,11 @@ impl Player {
         self.error = Some(format!("{err:#}"));
     }
 
-    /// Rebuilds the play order from the pool, keeping the current track as the
-    /// position in it. When shuffling, the current track comes first so every
-    /// other track is still ahead.
-    fn rebuild_queue(&mut self) {
-        let mut ids: Vec<i64> = self.pool.iter().map(|t| t.id).collect();
+    /// Shuffles the queue or puts it back in order, keeping the current track
+    /// as the position in it. When shuffling, that comes first so every other
+    /// track is still ahead.
+    fn rebuild_order(&mut self) {
+        let mut ids: Vec<i64> = self.unshuffled().collect();
         let current = self.current.as_ref().map(|t| t.id);
         if self.shuffle {
             for i in (1..ids.len()).rev() {
@@ -587,19 +665,15 @@ mod tests {
         }
     }
 
-    fn tracks(paths: &[&str]) -> Rc<Vec<TrackRow>> {
-        Rc::new(
-            paths
-                .iter()
-                .map(|path| TrackRow {
-                    id: id(path),
-                    path: path.to_string(),
-                    title: path.to_string(),
-                    duration_ms: Some(60_000),
-                    ..TrackRow::default()
-                })
-                .collect(),
-        )
+    fn tracks(paths: &[&str]) -> Vec<TrackRow> {
+        let track = |path: &&str| TrackRow {
+            id: id(path),
+            path: path.to_string(),
+            title: path.to_string(),
+            duration_ms: Some(60_000),
+            ..TrackRow::default()
+        };
+        paths.iter().map(track).collect()
     }
 
     fn id(path: &str) -> i64 {
@@ -610,7 +684,9 @@ mod tests {
         let fake = Rc::new(Fake::default());
         let output = fake.clone();
         let mut player = Player::new(Box::new(move || Ok(Box::new(output.clone()))), 7);
-        player.set_pool(tracks(paths));
+        let list = tracks(paths);
+        let order = list.iter().map(|track| track.id).collect();
+        player.restore(list, order, None);
         (player, fake)
     }
 
@@ -621,7 +697,7 @@ mod tests {
     #[test]
     fn a_lost_device_is_reopened_at_the_same_position() {
         let (mut player, out) = player(&["a", "b"]);
-        player.play_track(id("a"));
+        player.skip_to(id("a"));
         out.elapsed.set(Duration::from_secs(58));
         player.tick(); // Preloads b.
         assert_eq!(out.files(), ["a", "b"]);
@@ -640,7 +716,7 @@ mod tests {
         p.set_shuffle(true);
         let pool = tracks(&["a", "b", "c", "d"]);
         let order: Vec<i64> = ["c", "a", "d", "b"].map(id).to_vec();
-        p.restore(pool.clone(), order.clone(), pool[0].clone());
+        p.restore(pool.clone(), order.clone(), Some(pool[0].clone()));
         assert_eq!((now(&p), p.state()), (Some("a"), PlaybackState::Paused));
         assert_eq!(p.elapsed(), Duration::ZERO);
         assert!(out.files().is_empty(), "nothing is loaded yet");
@@ -649,7 +725,7 @@ mod tests {
         // Seeking before the first play counts.
         p.seek(Duration::from_secs(20));
         assert_eq!(p.elapsed(), Duration::from_secs(20));
-        p.toggle(None);
+        p.toggle();
         assert_eq!((now(&p), p.state()), (Some("a"), PlaybackState::Playing));
         assert_eq!(p.elapsed(), Duration::from_secs(20));
         p.next();
@@ -658,30 +734,128 @@ mod tests {
         assert_eq!(now(&p), Some("b"));
         p.next();
         assert_eq!(p.state(), PlaybackState::Stopped);
-        assert!(p.queue().is_empty());
+        // The queue is still there and starts over.
+        assert_eq!(p.queue(), order);
+        p.play();
+        assert_eq!(now(&p), Some("c"));
     }
 
     #[test]
-    fn a_shuffled_order_survives_library_changes() {
+    fn library_changes_update_the_queue_and_keep_its_order() {
         let (mut p, _) = player(&["a", "b", "c", "d"]);
         p.set_shuffle(true);
         let pool = tracks(&["a", "b", "c", "d"]);
         let order: Vec<i64> = ["c", "a", "d", "b"].map(id).to_vec();
-        p.restore(pool.clone(), order.clone(), pool[0].clone());
-        p.update_pool(pool);
+        p.restore(pool.clone(), order.clone(), Some(pool[0].clone()));
+        let mut edited = pool;
+        edited[0].title = "New".into();
+        p.update(edited);
         assert_eq!(p.queue(), order);
-        // New ones come later, removed ones go.
-        p.update_pool(tracks(&["a", "b", "c", "e", "f"]));
-        let queue = p.queue().to_vec();
-        assert_eq!(queue[..2], [id("c"), id("a")]);
-        let rest: HashSet<i64> = queue[2..].iter().copied().collect();
-        assert_eq!(rest, ["b", "e", "f"].map(id).into());
+        assert_eq!(p.current().unwrap().title, "New");
+        assert_eq!(p.queued_tracks()[1].title, "New");
         // The current one is gone: it plays on and the rest follows.
-        let after = queue[2];
-        p.update_pool(tracks(&["b", "c", "e", "f"]));
+        p.update(tracks(&["b", "c", "d"]));
+        assert_eq!(p.queue(), ["c", "d", "b"].map(id));
         assert_eq!(now(&p), Some("a"));
         p.next();
-        assert_eq!(p.current().unwrap().id, after);
+        assert_eq!(now(&p), Some("d"));
+        p.set_shuffle(false);
+        assert_eq!(p.queue(), ["b", "c", "d"].map(id));
+        p.next();
+        assert_eq!(p.state(), PlaybackState::Stopped);
+    }
+
+    #[test]
+    fn added_tracks_go_last_and_only_once() {
+        let (mut p, _) = player(&["a", "b", "c"]);
+        p.skip_to(id("a"));
+        // The current track stays; one that was waiting moves back.
+        p.add(tracks(&["a", "b", "x", "x"]));
+        assert_eq!(p.queue(), ["a", "c", "b", "x"].map(id));
+        for next in ["c", "b", "x"] {
+            p.next();
+            assert_eq!(now(&p), Some(next));
+        }
+        p.next();
+        assert_eq!(p.state(), PlaybackState::Stopped);
+        // After the end, only what was added since plays.
+        p.add(tracks(&["y"]));
+        p.play();
+        assert_eq!(now(&p), Some("y"));
+
+        let (mut p, _) = player(&[]);
+        p.play();
+        assert_eq!(p.state(), PlaybackState::Stopped);
+        p.add(tracks(&["a", "b"]));
+        p.play();
+        assert_eq!(now(&p), Some("a"));
+    }
+
+    #[test]
+    fn adding_near_the_end_of_the_last_track_continues_with_it() {
+        let (mut p, out) = player(&["a"]);
+        p.play();
+        p.seek(Duration::from_secs(58));
+        p.tick(); // Nothing to preload.
+        p.add(tracks(&["b"]));
+        p.tick();
+        assert_eq!(out.files(), ["a", "b"]);
+
+        // Also if that one was taken out of the queue.
+        let (mut p, out) = player(&["a"]);
+        p.play();
+        p.remove(&[id("a")]);
+        p.seek(Duration::from_secs(58));
+        p.tick();
+        p.add(tracks(&["b", "c"]));
+        p.tick();
+        assert_eq!(out.files(), ["a", "b"]);
+    }
+
+    #[test]
+    fn removing_and_reordering_keep_the_place() {
+        let (mut p, out) = player(&["a", "b", "c", "d", "e"]);
+        p.skip_to(id("b"));
+        p.reorder(["e", "b", "a", "d", "c"].map(id).to_vec());
+        p.remove(&[id("b"), id("a")]);
+        assert_eq!((now(&p), out.files()), (Some("b"), vec!["b".into()]));
+        p.next();
+        assert_eq!(now(&p), Some("d"));
+        p.previous();
+        assert_eq!(now(&p), Some("e"));
+        // Emptied: the current track is the last one.
+        p.remove(&["e", "d", "c"].map(id));
+        assert!(p.queue().is_empty() && p.queued_tracks().is_empty());
+        assert_eq!(now(&p), Some("e"));
+        p.next();
+        assert_eq!(p.state(), PlaybackState::Stopped);
+    }
+
+    #[test]
+    fn a_shuffled_queue_goes_back_to_its_own_order() {
+        let (mut p, _) = player(&["a"]);
+        p.set_shuffle(true);
+        p.play_all(Rc::new(tracks(&["d", "a", "c", "b", "e"])), Some(id("c")));
+        assert_eq!((now(&p), p.queue()[0]), (Some("c"), id("c")));
+        p.add(tracks(&["x"]));
+        assert_eq!(p.queue()[5], id("x"));
+        assert_eq!(p.queued_tracks()[5].path, "x");
+        p.set_shuffle(false);
+        assert_eq!(p.queue(), ["d", "a", "c", "b", "e", "x"].map(id));
+        p.next();
+        assert_eq!(now(&p), Some("b"));
+    }
+
+    #[test]
+    fn stopping_keeps_the_place_in_the_queue() {
+        let (mut p, _) = player(&["a", "b", "c"]);
+        p.skip_to(id("b"));
+        p.seek(Duration::from_secs(58));
+        p.tick(); // Preloads c.
+        p.stop();
+        assert_eq!(now(&p), None);
+        p.play();
+        assert_eq!(now(&p), Some("b"));
     }
 
     #[test]
@@ -697,7 +871,7 @@ mod tests {
     #[test]
     fn skipping_replaces_the_current_track_instead_of_queueing() {
         let (mut p, out) = player(&["a", "b", "c"]);
-        p.play_track(id("a"));
+        p.skip_to(id("a"));
         p.next();
         assert_eq!(out.files(), ["b"]);
         p.previous();
@@ -709,7 +883,7 @@ mod tests {
     #[test]
     fn preloads_near_the_end_and_switches_without_a_gap() {
         let (mut p, out) = player(&["a", "b", "c"]);
-        p.play_track(id("a"));
+        p.skip_to(id("a"));
         p.tick();
         assert_eq!(out.files(), ["a"]);
         p.seek(Duration::from_secs(58));
@@ -738,7 +912,7 @@ mod tests {
     fn without_gapless_the_next_track_starts_after_the_end() {
         let (mut p, out) = player(&["a", "b"]);
         p.set_gapless(false);
-        p.play_track(id("a"));
+        p.skip_to(id("a"));
         p.seek(Duration::from_secs(59));
         p.tick();
         assert_eq!(out.files(), ["a"]);
@@ -754,7 +928,7 @@ mod tests {
     fn repeat_one_repeats_on_its_own_but_next_moves_on() {
         let (mut p, out) = player(&["a", "b"]);
         p.set_repeat(RepeatMode::One);
-        p.play_track(id("a"));
+        p.skip_to(id("a"));
         out.finish_track();
         p.tick();
         assert_eq!(now(&p), Some("a"));
@@ -765,27 +939,15 @@ mod tests {
     #[test]
     fn unplayable_files_are_skipped_and_reported() {
         let (mut p, _) = player(&["a", "bad1", "bad2", "c"]);
-        p.play_track(id("a"));
+        p.skip_to(id("a"));
         p.next();
         assert_eq!(now(&p), Some("c"));
         assert!(p.take_error().unwrap().contains("cannot play"));
 
         let (mut p, _) = player(&["bad1", "bad2"]);
         p.set_repeat(RepeatMode::All);
-        p.play(None);
+        p.play();
         assert_eq!(p.state(), PlaybackState::Stopped);
-    }
-
-    #[test]
-    fn changing_the_filter_keeps_playing_then_draws_from_the_new_pool() {
-        let (mut p, out) = player(&["a", "b", "c"]);
-        p.play_track(id("b"));
-        p.set_pool(tracks(&["x", "y"]));
-        assert_eq!(out.files(), ["b"]);
-        p.next();
-        assert_eq!(now(&p), Some("x"));
-        p.next();
-        assert_eq!(now(&p), Some("y"));
     }
 
     #[test]
@@ -793,7 +955,7 @@ mod tests {
         let names = ["a", "b", "c", "d", "e", "f"];
         let (mut p, _) = player(&names);
         p.set_shuffle(true);
-        p.play_track(id("d"));
+        p.play_all(Rc::new(tracks(&names)), Some(id("d")));
         let mut heard = Vec::new();
         while let Some(path) = now(&p) {
             heard.push(path.to_string());
@@ -809,15 +971,14 @@ mod tests {
     fn volume_set_before_the_first_play_is_applied() {
         let (mut p, out) = player(&["a"]);
         p.set_volume(0.5);
-        p.play(None);
+        p.play();
         assert_eq!(out.volume.get(), 0.25);
     }
 
     #[test]
     fn a_missing_audio_device_is_reported_not_fatal() {
         let mut p = Player::new(Box::new(|| anyhow::bail!("no device")), 1);
-        p.set_pool(tracks(&["a"]));
-        p.play(None);
+        p.play_all(Rc::new(tracks(&["a"])), None);
         assert_eq!(p.state(), PlaybackState::Stopped);
         assert_eq!(p.take_error().unwrap(), "no device");
     }

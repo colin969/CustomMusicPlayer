@@ -84,8 +84,10 @@ pub struct SavedState {
     pub playlist: Option<i64>,
     /// Track that was playing or paused.
     pub current: Option<i64>,
-    /// Play order it was in; empty when stopped.
+    /// The queue in play order.
     pub queue: Vec<i64>,
+    /// The order it goes back to without shuffle; empty if that is the same.
+    pub unshuffled: Vec<i64>,
 }
 
 impl Default for SavedState {
@@ -98,6 +100,7 @@ impl Default for SavedState {
             playlist: None,
             current: None,
             queue: Vec::new(),
+            unshuffled: Vec::new(),
         }
     }
 }
@@ -181,6 +184,7 @@ mod tests {
             playlist: Some(3),
             current: Some(5),
             queue: vec![9, 5, 7],
+            unshuffled: vec![1, 2, 3],
         };
         let path = dir.dir().join("state.json");
         state.save(&path).unwrap();

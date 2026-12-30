@@ -14,11 +14,14 @@ const PADDING: f32 = 3.0;
 /// What choosing an entry does. Track commands act on the selected tracks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
-    PlayTrack(i64),
+    /// Plays the selection if that is several tracks, else from this one on.
+    Play(i64),
     EditTags,
+    AddToQueue,
     AddToNewPlaylist,
     AddToPlaylist(i64),
-    RemoveFromPlaylist,
+    /// From the open playlist or the queue.
+    Remove,
     MoveUp,
     MoveDown,
     NewPlaylist,

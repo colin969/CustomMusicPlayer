@@ -3,11 +3,13 @@
 mod common;
 
 use app::theme::Theme;
-use app::ui::{Files, MENU_BAR_HEIGHT, SIDEBAR_WIDTH, STATUS_BAR_HEIGHT, TRANSPORT_HEIGHT, menu};
+use app::ui::{
+    Files, MENU_BAR_HEIGHT, SIDEBAR_WIDTH, STATUS_BAR_HEIGHT, Source, TRANSPORT_HEIGHT, menu,
+};
 use common::{HEIGHT, Harness, seed_album};
 use core::config::{Config, SavedState};
 use core::db::TempDb;
-use core::db::dao::{albums, libraries};
+use core::db::dao::libraries;
 use core::engine::PlaybackState;
 use core::metadata;
 use core::playlists::{self, PlaylistKind};
@@ -25,6 +27,12 @@ fn track_y(ix: usize) -> f32 {
     MENU_BAR_HEIGHT + (ROW + 2.0) + ROW + ROW * (ix as f32 + 0.5)
 }
 
+/// Centre of track `ix` in the queue or a manual playlist, which have no album
+/// headings.
+fn flat_y(ix: usize) -> f32 {
+    track_y(ix) - ROW
+}
+
 /// Centre of entry `ix` of a context menu opened at `y`.
 fn entry_y(y: f32, ix: usize) -> f32 {
     y + 4.0 + ROW * (ix as f32 + 0.5)
@@ -35,12 +43,12 @@ fn field_y(ix: usize) -> f32 {
     31.0 + ROW * (ix as f32 + 0.5)
 }
 
-/// Centre of the "+" in the playlist header, for a sidebar with `playlists`
-/// playlists and the four standard libraries plus "All".
+/// Centre of the "+" in the playlist header, for a sidebar with the queue,
+/// `playlists` playlists and the four standard libraries plus "All".
 fn add_playlist_y(playlists: usize) -> f32 {
     let art_top = HEIGHT - STATUS_BAR_HEIGHT - TRANSPORT_HEIGHT - SIDEBAR_WIDTH - 1.0;
     let library_section = 1.0 + 22.0 + ROW * 5.0;
-    art_top - library_section - ROW * playlists as f32 - 11.0
+    art_top - library_section - ROW * (playlists as f32 + 1.0) - 11.0
 }
 
 fn titles(ui: &Harness) -> Vec<String> {
@@ -88,7 +96,7 @@ fn editing_one_track_saves_it_to_the_file_and_the_table() {
     let (mut ui, dir) = with_files(3);
     ui.right_click(X, track_y(1));
     ui.screenshot("track-menu");
-    ui.click(X + 30.0, entry_y(track_y(1), 1)); // Edit Tags…
+    ui.click(X + 30.0, entry_y(track_y(1), 2)); // Edit Tags…
     ui.enter_dialog();
     ui.screenshot("tag-editor");
 
@@ -207,9 +215,11 @@ fn the_editor_assigns_libraries_and_offsets() {
     assert!(!ui.dialog_open());
 
     let conn = ui.db.db().lock();
-    let album = ui.read(|r| r.tracks()[0].album_id).unwrap();
     let asmr = libraries::find_or_create(&conn, "ASMR").unwrap();
-    assert!(albums::libraries_for(&conn, album).unwrap().contains(&asmr));
+    for track in ui.read(|r| r.tracks().to_vec()) {
+        let ids = core::db::dao::tracks::libraries_for(&conn, track.id).unwrap();
+        assert!(ids.contains(&asmr));
+    }
     let id = ui.read(|r| r.tracks()[0].id);
     let track = core::db::dao::tracks::find_by_id(&conn, id).unwrap();
     assert_eq!(track.unwrap().song_gain_db, Some(-3.5));
@@ -220,29 +230,29 @@ fn playlists_are_created_named_reordered_and_deleted() {
     let mut ui = Harness::new(library(), Theme::light());
     ui.key("ctrl-a");
     ui.right_click(X, track_y(0));
-    ui.click(X + 30.0, entry_y(track_y(0), 2) + 7.0); // Add to New Playlist
+    ui.click(X + 30.0, entry_y(track_y(0), 3) + 7.0); // Add to New Playlist
     ui.type_text("Late Night");
     ui.key("enter");
     let playlist = ui.read(|r| r.playlists()[0].clone());
     assert_eq!(playlist.name, "Late Night");
     assert!(ui.audio.files().is_empty());
 
-    let row = add_playlist_y(1) + ROW;
+    let row = playlist_y(0, 1);
     ui.click(60.0, row);
     assert_eq!(titles(&ui).len(), 5);
     // Move the second track up.
-    ui.right_click(X, track_y(1));
+    ui.right_click(X, flat_y(1));
     ui.screenshot("playlist-menu");
-    ui.click(X + 30.0, entry_y(track_y(1), 2) + 7.0);
+    ui.click(X + 30.0, entry_y(flat_y(1), 3) + 7.0);
     assert_eq!(titles(&ui)[..2], ["Alpha 2", "Alpha 1"]);
     // Playback stays within the playlist and its order.
-    ui.double_click(X, track_y(0));
+    ui.double_click(X, flat_y(0));
     ui.dispatch(menu::NextTrack);
     let playing = ui.read(|r| r.player().current().map(|t| t.title.clone()));
     assert_eq!(playing.as_deref(), Some("Alpha 1"));
     // Remove it.
-    ui.right_click(X, track_y(0));
-    ui.click(X + 30.0, entry_y(track_y(0), 4) + 7.0);
+    ui.right_click(X, flat_y(0));
+    ui.click(X + 30.0, entry_y(flat_y(0), 5) + 7.0);
     assert_eq!(titles(&ui).len(), 4);
     ui.screenshot("playlist");
 
@@ -272,7 +282,7 @@ fn a_playlist_from_a_filter_follows_the_library() {
     assert_eq!(playlist.kind, PlaylistKind::Dynamic);
     assert_eq!(playlist.name, "New playlist");
 
-    ui.click(60.0, add_playlist_y(1) + ROW);
+    ui.click(60.0, playlist_y(0, 1));
     assert_eq!(titles(&ui).len(), 3);
     seed_album(&ui.db, "Gamma", "Aki", 2);
     ui.update_root(|root, cx| root.library_changed(cx));
@@ -406,9 +416,14 @@ fn with_playlists() -> (Harness, i64, i64) {
     (Harness::new(db, Theme::light()), mix, empty)
 }
 
+/// Vertical centre of the queue's row in the sidebar, above `count` playlists.
+fn queue_y(count: usize) -> f32 {
+    add_playlist_y(count) + ROW
+}
+
 /// Vertical centre of playlist `ix` of `count` in the sidebar.
 fn playlist_y(ix: usize, count: usize) -> f32 {
-    add_playlist_y(count) + ROW * (ix as f32 + 1.0)
+    queue_y(count) + ROW * (ix as f32 + 1.0)
 }
 
 fn members(ui: &Harness, playlist: i64) -> usize {
@@ -466,15 +481,15 @@ fn dragging_reorders_the_open_playlist() {
     ui.click(60.0, playlist_y(0, 2));
     let first = titles(&ui)[0].clone();
     // To the lower half of the third row: after it.
-    let to = (X, track_y(2) + ROW * 0.3);
-    ui.drag_hold((X, track_y(0)), to);
+    let to = (X, flat_y(2) + ROW * 0.3);
+    ui.drag_hold((X, flat_y(0)), to);
     ui.screenshot("drag-reorder");
     ui.drop_at(to);
     assert_eq!(titles(&ui)[..3], ["Alpha 2", "Alpha 3", first.as_str()]);
     // The first two together, below everything.
-    ui.click(X, track_y(0));
-    ui.click_with(X, track_y(1), Modifiers::shift());
-    ui.drag_hold((X, track_y(0)), (X, 700.0));
+    ui.click(X, flat_y(0));
+    ui.click_with(X, flat_y(1), Modifiers::shift());
+    ui.drag_hold((X, flat_y(0)), (X, 700.0));
     ui.drop_at((X, 700.0));
     assert_eq!(titles(&ui)[3..], ["Alpha 2", "Alpha 3"]);
     assert_eq!(titles(&ui)[0], first);
@@ -494,7 +509,7 @@ fn dragging_near_the_edge_scrolls_the_table() {
     let mut ui = Harness::new(db, Theme::light());
     ui.click(60.0, playlist_y(0, 1));
     let edge = (X, HEIGHT - STATUS_BAR_HEIGHT - TRANSPORT_HEIGHT - 3.0);
-    ui.drag_hold((X, track_y(0)), edge);
+    ui.drag_hold((X, flat_y(0)), edge);
     for _ in 0..200 {
         ui.advance(std::time::Duration::from_millis(16));
     }
@@ -550,7 +565,7 @@ fn the_keyboard_moves_extends_plays_and_removes() {
     assert_eq!(selection(&ui), ["Alpha 3"], "the next one takes its place");
 
     // While naming a playlist, keys belong to the text.
-    ui.click(X, track_y(0));
+    ui.click(X, flat_y(0));
     ui.right_click(60.0, playlist_y(0, 2));
     ui.click(90.0, entry_y(playlist_y(0, 2), 0));
     ui.key("delete");
@@ -706,14 +721,16 @@ fn every_view_in_both_themes() {
         shot(&mut ui, "menu");
         ui.key("escape");
         ui.click(60.0, playlist_y(0, 2));
-        ui.right_click(X, track_y(1));
+        ui.right_click(X, flat_y(1));
         shot(&mut ui, "popup");
         ui.key("escape");
-        let to = (X, track_y(2) + ROW * 0.3);
-        ui.drag_hold((X, track_y(0)), to);
+        let to = (X, flat_y(2) + ROW * 0.3);
+        ui.drag_hold((X, flat_y(0)), to);
         shot(&mut ui, "drag");
         ui.key("escape");
         ui.drop_at(to);
+        ui.click(60.0, queue_y(2));
+        shot(&mut ui, "queue");
 
         ui.dispatch(menu::Preferences);
         ui.enter_dialog();
@@ -832,7 +849,7 @@ fn a_playlist_queue_keeps_its_order_after_a_restart() {
         Some(files(&dir)),
     );
     ui.click(60.0, playlist_y(0, 1));
-    ui.double_click(X, track_y(0));
+    ui.double_click(X, flat_y(0));
     ui.advance(Duration::from_millis(500));
     let mut ui = restart(ui, config, files(&dir));
     assert_eq!(titles(&ui), ["Beta 2", "Alpha 1", "Alpha 3"]);
@@ -900,4 +917,114 @@ fn importing_a_split_album_offers_one_album_artist() {
     let mut undone = album_artists(&ui);
     undone.sort();
     assert_eq!(undone, ["Aki", "Bo", "Cy"]);
+}
+
+#[test]
+fn the_queue_is_shown_changed_and_skipped_through() {
+    let (mut ui, _, _) = with_playlists();
+    let queue = |ui: &Harness| ui.read(|r| r.player().queue().len());
+    ui.click(60.0, queue_y(2));
+    assert_eq!(ui.read(|r| r.source()), Source::Queue);
+    ui.screenshot("queue-empty");
+    ui.click(60.0, queue_y(2));
+    assert_eq!(ui.read(|r| r.source()), Source::Library);
+
+    // Adding from the context menu does not play.
+    ui.click(X, track_y(1));
+    ui.click_with(X, track_y(2), Modifiers::shift());
+    ui.right_click(X, track_y(1));
+    ui.screenshot("queue-menu");
+    ui.click(X + 30.0, entry_y(track_y(1), 1));
+    assert_eq!(
+        ui.read(|r| r.status().to_string()),
+        "Added 2 tracks to the queue"
+    );
+    assert_eq!((queue(&ui), now(&ui)), (2, None));
+    // Neither does dropping on it.
+    ui.click(X, track_y(0));
+    ui.drag_hold((X, track_y(0)), (60.0, queue_y(2)));
+    ui.drop_at((60.0, queue_y(2)));
+    assert_eq!(queue(&ui), 3);
+
+    // The play button plays the queue, not what is selected in the library.
+    ui.key("space");
+    assert_eq!(now(&ui).as_deref(), Some("Alpha 2"));
+    ui.click(60.0, queue_y(2));
+    assert_eq!(titles(&ui), ["Alpha 2", "Alpha 3", "Alpha 1"]);
+    // Double click skips and keeps the queue.
+    ui.double_click(X, flat_y(2));
+    assert_eq!(now(&ui).as_deref(), Some("Alpha 1"));
+    assert_eq!(queue(&ui), 3);
+    // Reorder: the last to the top.
+    let to = (X, flat_y(0) - ROW * 0.3);
+    ui.drag_hold((X, flat_y(2)), to);
+    ui.screenshot("queue-drag");
+    ui.drop_at(to);
+    assert_eq!(titles(&ui), ["Alpha 1", "Alpha 2", "Alpha 3"]);
+    // Remove the track that is up next.
+    ui.click(X, flat_y(1));
+    ui.key("delete");
+    assert_eq!(titles(&ui), ["Alpha 1", "Alpha 3"]);
+    assert_eq!(ui.read(|r| r.selection()[0].title.clone()), "Alpha 3");
+    ui.dispatch(menu::NextTrack);
+    assert_eq!(now(&ui).as_deref(), Some("Alpha 3"));
+    ui.dispatch(menu::ToggleShuffle);
+    assert_eq!(titles(&ui), ["Alpha 3", "Alpha 1"], "shows the play order");
+    ui.dispatch(menu::ToggleShuffle);
+    assert_eq!(titles(&ui), ["Alpha 1", "Alpha 3"]);
+
+    // Looking around does not touch the queue, playing something does.
+    ui.click(60.0, MENU_BAR_HEIGHT + 22.0 + ROW * 2.5);
+    assert_eq!(titles(&ui), ["Beta 1", "Beta 2"]);
+    assert_eq!(queue(&ui), 2);
+    ui.double_click(X, track_y(1));
+    ui.click(60.0, queue_y(2));
+    assert_eq!(titles(&ui), ["Beta 1", "Beta 2"]);
+    assert_eq!(now(&ui).as_deref(), Some("Beta 2"));
+}
+
+#[test]
+fn playing_a_selection_queues_only_that() {
+    let mut ui = Harness::new(library(), Theme::light());
+    ui.click(X, track_y(0));
+    ui.click_with(X, track_y(2), Modifiers::control());
+    ui.right_click(X, track_y(2));
+    ui.click(X + 30.0, entry_y(track_y(2), 0)); // Play
+    assert_eq!(now(&ui).as_deref(), Some("Alpha 1"));
+    ui.dispatch(menu::NextTrack);
+    assert_eq!(now(&ui).as_deref(), Some("Alpha 3"));
+    ui.dispatch(menu::NextTrack);
+    assert_eq!(now(&ui), None);
+}
+
+#[test]
+fn a_queue_that_is_not_playing_comes_back_too() {
+    let db = library();
+    let dir = db.dir().to_path_buf();
+    let state = SavedState::default();
+    let mut ui = Harness::with_services(
+        db,
+        Theme::light(),
+        Config::default(),
+        state,
+        Some(files(&dir)),
+    );
+    for ix in [2, 0] {
+        ui.right_click(X, track_y(ix));
+        ui.click(X + 30.0, entry_y(track_y(ix), 1));
+    }
+    ui.advance(Duration::from_millis(500));
+    let mut ui = restart(ui, Config::default(), files(&dir));
+    assert_eq!(ui.read(|r| r.player().state()), PlaybackState::Stopped);
+    ui.click(60.0, queue_y(0));
+    assert_eq!(titles(&ui), ["Alpha 3", "Alpha 1"]);
+    ui.key("space");
+    assert_eq!(now(&ui).as_deref(), Some("Alpha 3"));
+
+    // Edits to the library show up in it.
+    let id = ui.read(|r| r.tracks()[1].id);
+    let sql = "UPDATE tracks SET title = 'Renamed' WHERE id = ?1";
+    ui.db.db().lock().execute(sql, [id]).unwrap();
+    ui.update_root(|root, cx| root.library_changed(cx));
+    assert_eq!(titles(&ui), ["Alpha 3", "Renamed"]);
 }

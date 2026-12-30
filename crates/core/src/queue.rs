@@ -1,6 +1,8 @@
 //! Playback queue: an ordered snapshot of track ids with a cursor,
 //! shuffle, and repeat modes. Pure logic — no I/O, no database.
 
+use std::collections::HashMap;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RepeatMode {
     Off,
@@ -11,6 +13,7 @@ pub enum RepeatMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackQueue {
     order: Vec<i64>,
+    /// One past the last track once the queue has ended.
     cursor: usize,
     repeat: RepeatMode,
 }
@@ -53,6 +56,32 @@ impl PlaybackQueue {
         &self.order
     }
 
+    /// Changes the tracks or their order. The cursor stays on its track, or
+    /// moves to the next one left if that was removed. Returns whether it stayed.
+    pub fn replace(&mut self, order: Vec<i64>) -> bool {
+        let position: HashMap<i64, usize> = order.iter().copied().zip(0..).collect();
+        let (before, after) = self.order.split_at(self.cursor.min(self.order.len()));
+        let left = |id: &i64| position.get(id).copied();
+        let stayed = after.first().is_some_and(|id| position.contains_key(id));
+        self.cursor = after
+            .iter()
+            .find_map(left)
+            .or_else(|| Some(before.iter().rev().find_map(left)? + 1))
+            .unwrap_or(0);
+        self.order = order;
+        stayed
+    }
+
+    /// Moves the cursor to the first track.
+    pub fn rewind(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// Moves the cursor behind the last track.
+    pub fn end(&mut self) {
+        self.cursor = self.order.len();
+    }
+
     pub fn repeat(&self) -> RepeatMode {
         self.repeat
     }
@@ -92,7 +121,7 @@ impl PlaybackQueue {
             return None;
         }
         match self.repeat {
-            RepeatMode::One => Some(self.order[self.cursor]),
+            RepeatMode::One => self.current(),
             RepeatMode::All => {
                 self.cursor = (self.cursor + 1) % self.order.len();
                 Some(self.order[self.cursor])
@@ -117,7 +146,7 @@ impl PlaybackQueue {
             return None;
         }
         match self.repeat {
-            RepeatMode::One => Some(self.order[self.cursor]),
+            RepeatMode::One => self.current(),
             RepeatMode::All => {
                 if self.cursor == 0 {
                     self.cursor = self.order.len() - 1;

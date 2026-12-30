@@ -150,15 +150,15 @@ impl RootView {
         }
     }
 
-    /// Reorders the open playlist.
+    /// Reorders the queue or the open playlist.
     pub(super) fn drop_in_table(&mut self, cx: &mut Context<Self>) {
         let drag = std::mem::take(&mut self.dragging);
-        let (Some(line), Some(playlist)) = (drag.line, self.manual_playlist()) else {
+        let Some(line) = drag.line.filter(|_| self.can_arrange()) else {
             return;
         };
         let order: Vec<i64> = self.tracks.iter().map(|track| track.id).collect();
         let order = playlists::move_to(&order, &drag.tracks, line.to);
-        if let Err(err) = playlists::set_order(&self.db, playlist.id, &order) {
+        if let Err(err) = self.arrange(order, cx) {
             self.status = format!("{err:#}").into();
         }
         self.refresh_playlists();
@@ -169,6 +169,12 @@ impl RootView {
         let drag = std::mem::take(&mut self.dragging);
         self.add_to_playlist(id, &drag.tracks);
         self.refresh_playlists();
+        cx.notify();
+    }
+
+    pub(super) fn drop_on_queue(&mut self, cx: &mut Context<Self>) {
+        let drag = std::mem::take(&mut self.dragging);
+        self.add_to_queue(&drag.tracks, cx);
         cx.notify();
     }
 

@@ -121,8 +121,10 @@ A new file becomes an existing track whose file is gone (`moved`) if size,
 duration and tags are the same and there is exactly one candidate on both sides.
 
 Tracks outside `roots` are marked missing, so do not scan with an empty list.
-An album whose tracks were all retagged keeps its id, gain and libraries; a
-split-off album inherits them; emptied albums are deleted.
+An album whose tracks were all retagged keeps its id and gain; a
+split-off album inherits the gain; emptied albums are deleted. Tracks keep their
+libraries. New ones join those of their album if it is not mixed, else the
+default one.
 
 ## Playlists — `core::playlists`
 
@@ -156,6 +158,8 @@ impl PlaybackQueue {
     pub fn current(&self) -> Option<i64>;  pub fn cursor(&self) -> Option<usize>;
     pub fn next(&mut self) -> Option<i64>;  pub fn prev(&mut self) -> Option<i64>;
     pub fn select(&mut self, track_id: i64) -> bool;
+    pub fn replace(&mut self, order: Vec<i64>) -> bool; // cursor stays on its track
+    pub fn rewind / end(&mut self);
 }
 pub struct SplitMix64; // SplitMix64::new(seed), .below(n) -> index in [0,n)
 ```
@@ -185,9 +189,11 @@ pub fn sine_wave_wav(sample_rate: u32, freq: f32, seconds: f32) -> Vec<u8>;
 
 ## Player (transport logic) — `core::player`
 
-`queue()` and `current()` are saved; `restore(pool, order, current)` brings them
-back paused, without opening the audio device. `update_pool` is for library
-changes and keeps a shuffled order; `set_pool` is for a new view.
+The queue belongs to the player and changes only through it. Tracks are in it
+once. `queue()`, `unshuffled()` and `current()` are saved; `restore` brings them
+back, paused if there was a current track, without opening the audio device.
+After the library changed, pass the queued tracks to `update`. `revision()`
+changes whenever the queue does.
 
 Use this from the UI rather than `Engine` directly. It owns the queue, gapless
 preloading, shuffle/repeat, volume, and skipping of unplayable files.
@@ -198,8 +204,11 @@ impl Output for Engine {}
 pub type OpenOutput = Box<dyn Fn() -> anyhow::Result<Box<dyn Output>>>;
 impl Player {
     pub fn new(open: OpenOutput, seed: u64) -> Self;   // device opens on first play
-    pub fn set_pool(&mut self, Rc<Vec<TrackRow>>);     // the current filter's tracks
-    pub fn play_track(&mut self, id: i64);  pub fn play / toggle(&mut self, preferred: Option<i64>);
+    pub fn play_all(&mut self, Rc<Vec<TrackRow>>, first: Option<i64>); // replaces the queue
+    pub fn skip_to(&mut self, id: i64);  pub fn play / toggle(&mut self);
+    pub fn add(&mut self, Vec<TrackRow>);  pub fn remove(&mut self, &[i64]);
+    pub fn reorder(&mut self, Vec<i64>);  pub fn update(&mut self, Vec<TrackRow>);
+    pub fn queue(&self) -> &[i64];  pub fn queued_tracks(&self) -> Rc<Vec<TrackRow>>; // play order
     pub fn pause / stop / next / previous(&mut self);  pub fn seek(&mut self, Duration);
     pub fn set_shuffle / set_repeat / set_gapless / set_volume(&mut self, ..);
     pub fn tick(&mut self);                            // poll while playing
@@ -254,8 +263,8 @@ pub struct PlaybackConfig { pub gapless_enabled: bool, pub crossfade_ms: u64 }
 ## DAO (rarely needed directly) — `core::db::dao`
 
 `tracks::{find_by_id, find_by_path, insert, update, set_gain, mark_missing,
-artists_for}` · `albums::{find_or_create(AlbumUpsert), by_id, by_key, rename, set_gain,
-set_libraries, album_artists, libraries_for}` · `artists::find_or_create` ·
+artists_for, set_libraries, libraries_for, common_libraries}` · `albums::{find_or_create(AlbumUpsert), by_id, by_key, rename, set_gain,
+album_artists}` · `artists::find_or_create` ·
 `libraries::{find_or_create, list, default_id, rename, delete}`. `AlbumUpsert`/`TrackUpsert` mirror the
 tables; `TrackUpsert.track_artists: Vec<(role, name)>` where role ∈
 `"artist"|"composer"|"performer"`. All take `&Connection`.
@@ -280,7 +289,7 @@ pub struct Rgb(u32);  // Rgb::value() -> u32 for gpui::rgb(rgb.value())
 - `crates/app/assets/themes/light.json`, `dark.json`
 - `crates/app/assets/fonts/NotoSansCJKjp-Regular.otf`, `-Bold.otf` (+ `OFL.txt`)
 - Test album (not committed): `test_audio/album/*.flac` + `cover.jpg`
-- Tag fixtures: `crates/core/tests/fixtures/tone.flac`, `second.mp3`
+- Tag fixtures: `crates/core/tests/fixtures/tone.flac`, `second.mp3`, `tone.opus`
 
 ## Gotchas
 
@@ -289,7 +298,8 @@ pub struct Rgb(u32);  // Rgb::value() -> u32 for gpui::rgb(rgb.value())
 - `FilterState.search` is FTS5 — pass raw text; `tracks()` sanitizes it.
 - Multi-value tags are `;`-split in `metadata::read`; display strings are
   already joined with `"; "` in `TrackRow`.
-- `.opus` is scanned but symphonia cannot decode Opus (no codec) — hide/avoid
-  for playback; FLAC/MP3/OGG-Vorbis/M4A/WAV work.
+- Opus is played by `core::opus`: symphonia reads the file, the system's libopus
+  (found with pkg-config when building) decodes it, because symphonia cannot.
+  Mono and stereo only. `engine::open_source` picks it by content, not by name.
 - UI commands are actions in `ui::menu`; `RootView` handles them. They only
   arrive while something inside `RootView` has focus.

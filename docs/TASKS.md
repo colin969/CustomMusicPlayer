@@ -318,14 +318,22 @@ Known differences from foobar: no spectrum display or output device list, and
 - **Taskbar icon**: `install.sh` tells KDE to look for new icon folders and also
   installs PNG sizes.
 - **Queue after a restart**: play order, current track and open playlist are in
-  `state.json`. The track always starts paused at 0:00. If the table shows
-  something else than the old queue, that queue goes on until the view changes
-  or a track is played from the table.
+  `state.json`. The track always starts paused at 0:00.
 - **Split albums**: after new files are added, albums in one folder with the same
   title but different album artists are offered one common album artist
   (`core::album_artist`). Nothing is written unless confirmed, and it can be
   undone. Library > Fix Missing Album Artists… checks the whole library.
 - Verify: tests in `core` (player, album_artist) and `editing.rs`.
+
+### ✅ Opus, libraries per track, queue (user's requests, 2026-12-30)
+- **Opus**: `core::opus`. Same length as ffmpeg's output and an average
+  difference of 0.00006; seeking lands on the exact sample. To check a file:
+  `OPUS_FILE=… cargo test -p core compare_with_ffmpeg -- --ignored --nocapture`.
+- **Libraries per track** (migration 5), measured first; see PLAN §5.4.
+- **Queue** as a temporary playlist with its own view; rules in PLAN §6.1.
+- **Flat list** for the queue and manual playlists.
+- Verify: `opus`, `player`, `scan`, `query`, `edit`, `migrations` tests in `core`
+  and the queue tests in `editing.rs`.
 
 ### Out of scope for now
 Decided by the user on 2026-12-30:
