@@ -12,6 +12,7 @@ use rodio::Source;
 
 use crate::config::PlaybackConfig;
 use crate::gain;
+use crate::opus::{self, OpusSource};
 use crate::readahead::{self, Handle, ReadAhead};
 
 /// Frames per device buffer, about 85 ms at 48 kHz.
@@ -225,10 +226,14 @@ impl Engine {
 /// Opens a file for playback with its track gain applied. Going through
 /// `File` tells the decoder the stream length, which seeking needs.
 fn open_source(path: &Path, gain_db: f64) -> anyhow::Result<impl Source + Send + 'static> {
-    let file = File::open(path)
+    let mut file = File::open(path)
         .with_context(|| format!("failed to open audio file {}", path.display()))?;
-    let decoder = rodio::Decoder::try_from(file)
-        .with_context(|| format!("failed to decode audio file {}", path.display()))?;
+    let failed = || format!("failed to decode audio file {}", path.display());
+    let decoder: Box<dyn Source + Send> = if opus::is_opus(&mut file).with_context(failed)? {
+        Box::new(OpusSource::new(file).with_context(failed)?)
+    } else {
+        Box::new(rodio::Decoder::try_from(file).with_context(failed)?)
+    };
     Ok(decoder.amplify(gain::db_to_linear(gain_db) as f32))
 }
 
@@ -322,6 +327,19 @@ mod tests {
     }
 
     #[test]
+    fn opus_and_other_files_open_with_their_gain() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let peak = |gain_db| {
+            let source = open_source(&fixtures.join("tone.opus"), gain_db).unwrap();
+            assert_eq!(source.total_duration(), Some(Duration::from_secs(3)));
+            source.fold(0f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert!((peak(-6.0) / peak(0.0) - 0.501).abs() < 0.001);
+        assert!(open_source(&fixtures.join("tone.flac"), 0.0).is_ok());
+        assert!(open_source(&fixtures.join("cover.png"), 0.0).is_err());
+    }
+
+    #[test]
     fn playback_config_defaults_and_updates() {
         let Ok(engine) = Engine::new() else {
             return; // no audio device on this host: treat as skipped
@@ -373,5 +391,15 @@ mod tests {
         assert_eq!(engine.dropouts(), 0);
         engine.stop();
         assert_eq!((engine.queued(), engine.elapsed()), (0, Duration::ZERO));
+
+        let opus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone.opus");
+        engine.play_now(&opus, 0.0).unwrap();
+        engine.seek(Duration::from_secs(1));
+        wait(700);
+        let at = engine.elapsed();
+        assert!(
+            at > Duration::from_secs(1) && at < Duration::from_secs(3),
+            "{at:?}"
+        );
     }
 }

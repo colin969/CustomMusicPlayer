@@ -9,6 +9,7 @@ pub mod edit;
 pub mod engine;
 pub mod gain;
 pub mod metadata;
+mod opus;
 pub mod player;
 pub mod playlists;
 pub mod query;

@@ -32,7 +32,8 @@ free.
 ## GPUI Linux system deps (all satisfied)
 
 Present via pkg-config: `fontconfig`, `wayland-client`, `xkbcommon`, `xcb`,
-`xkbcommon-x11`, `vulkan`. Nothing to install for GPUI.
+`xkbcommon-x11`, `vulkan`. Nothing to install for GPUI. Opus playback links the
+system's `opus` library the same way.
 
 ## Testing the UI
 
