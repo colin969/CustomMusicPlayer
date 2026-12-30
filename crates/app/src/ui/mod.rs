@@ -43,6 +43,7 @@ mod about;
 mod album_artists;
 mod art;
 mod drag;
+mod gain;
 pub mod keys;
 pub mod menu;
 mod menubar;
@@ -215,6 +216,7 @@ pub struct RootView {
     focus: FocusHandle,
     seek_bounds: SliderBounds,
     volume_bounds: SliderBounds,
+    gains: gain::Gains,
     /// Slider being dragged and its current value.
     drag: Option<(SliderKind, f32)>,
     track_table: track_area::TrackTable,
@@ -300,6 +302,7 @@ impl RootView {
             focus,
             seek_bounds: SliderBounds::default(),
             volume_bounds: SliderBounds::default(),
+            gains: Default::default(),
             drag: None,
             track_table: track_area::TrackTable::new(),
             sidebar: sidebar::Sidebar::new(),
@@ -379,6 +382,7 @@ impl RootView {
             }
         }
         self.player.update(tracks);
+        self.hear_gains();
     }
 
     /// Skips to a track in the queue. Elsewhere, replaces the queue with what
@@ -1263,6 +1267,10 @@ impl RootView {
         let value = match kind {
             SliderKind::Seek => self.seek_bounds.value_at(x),
             SliderKind::Volume => self.volume_bounds.value_at(x),
+            SliderKind::Gain(gain) => {
+                self.drag_gain(gain, x);
+                0.0
+            }
         };
         self.drag = Some((kind, value));
         if kind == SliderKind::Volume {
@@ -1276,6 +1284,7 @@ impl RootView {
         if let Some((SliderKind::Seek, value)) = self.drag.take() {
             self.control(|player| player.seek(player.duration().mul_f32(value)), cx);
         }
+        self.end_gain_drag(cx);
         cx.notify();
     }
 
@@ -1621,6 +1630,14 @@ impl Render for RootView {
                         view.band = None;
                     }
                 }))
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|view, _: &MouseUpEvent, _, cx| {
+                        if view.drag.is_some() {
+                            view.end_drag(cx);
+                        }
+                    }),
+                )
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|view, _: &MouseUpEvent, _, cx| {
@@ -1641,7 +1658,13 @@ impl Render for RootView {
                         .child(self.track_table.render(rows, empty)),
                 )
                 .child(transport::render(&theme, &transport, &self.seek_bounds, cx))
-                .child(status_bar::render(&theme, status, &self.volume_bounds, cx));
+                .child(status_bar::render(
+                    &theme,
+                    status,
+                    &self.volume_bounds,
+                    &self.gains,
+                    cx,
+                ));
 
         if let Some(menu_ix) = self.open_menu {
             root = root

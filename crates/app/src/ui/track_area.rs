@@ -726,6 +726,7 @@ mod tests {
             duration_ms: Some(65_000),
             codec: None,
             song_gain_db: None,
+            album_gain_db: None,
             mtime_ms: None,
             size_bytes: None,
             missing: false,

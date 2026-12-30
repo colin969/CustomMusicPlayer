@@ -49,6 +49,8 @@ struct Shared {
     position: AtomicU64,
     /// One more than the number of the seek whose audio is decoded to the end.
     complete: AtomicU32,
+    /// Amplitude factor, as the bits of an `f32`.
+    gain: AtomicU32,
 }
 
 /// Controls a track from outside the audio thread.
@@ -67,6 +69,11 @@ impl Handle {
             .target
             .store(pack(seek.wrapping_add(1), frame), Ordering::Release);
         self.decoder.unpark();
+    }
+
+    /// Takes effect within a chunk, however much is decoded already.
+    pub fn set_gain(&self, gain: f32) {
+        self.shared.gain.store(gain.to_bits(), Ordering::Relaxed);
     }
 
     pub fn position(&self) -> Duration {
@@ -91,6 +98,11 @@ pub(crate) struct ReadAhead {
     starved: Arc<AtomicU32>,
     current: Vec<f32>,
     next: usize,
+    /// Amplitude factor of the next sample, how much it changes per sample and
+    /// where it is heading. Jumps would click.
+    gain: f32,
+    gain_step: f32,
+    gain_target: f32,
     /// Samples of silence left to play because the ring was empty.
     silence: usize,
     /// Waiting for the reserve, so an empty ring is no new dropout.
@@ -101,10 +113,12 @@ pub(crate) struct ReadAhead {
     rate: NonZero<u32>,
 }
 
-/// Starts decoding `source`, converted to the given format. Dropouts caused by
+/// Starts decoding `source`, converted to the given format, to be played with
+/// `gain` as the amplitude factor. Dropouts caused by
 /// the decoder falling behind are counted in `starved`.
 pub(crate) fn spawn(
     source: impl Source + Send + 'static,
+    gain: f32,
     channels: NonZero<u16>,
     rate: NonZero<u32>,
     starved: Arc<AtomicU32>,
@@ -117,6 +131,7 @@ pub(crate) fn spawn(
         target: AtomicU64::new(0),
         position: AtomicU64::new(0),
         complete: AtomicU32::new(0),
+        gain: AtomicU32::new(gain.to_bits()),
     });
     let decoder_shared = shared.clone();
     let thread = std::thread::Builder::new()
@@ -137,6 +152,9 @@ pub(crate) fn spawn(
         starved,
         current: Vec::new(),
         next: 0,
+        gain,
+        gain_step: 0.0,
+        gain_target: gain,
         silence: 0,
         buffering: true,
         seek: 0,
@@ -238,6 +256,9 @@ impl ReadAhead {
         let _ = self
             .used
             .push(std::mem::replace(&mut self.current, chunk.samples));
+        self.gain = self.gain_target;
+        self.gain_target = f32::from_bits(self.shared.gain.load(Ordering::Relaxed));
+        self.gain_step = (self.gain_target - self.gain) / self.current.len().max(1) as f32;
     }
 
     fn wait(&mut self) {
@@ -257,7 +278,9 @@ impl Iterator for ReadAhead {
             }
             if let Some(sample) = self.current.get(self.next) {
                 self.next += 1;
-                return Some(*sample);
+                let sample = *sample * self.gain;
+                self.gain += self.gain_step;
+                return Some(sample);
             }
             if self.ended {
                 return None;
@@ -370,7 +393,7 @@ mod tests {
             end: seconds * RATE.get() as u64,
             stall,
         };
-        let (source, handle) = spawn(counter, MONO, RATE, starved.clone()).unwrap();
+        let (source, handle) = spawn(counter, 1.0, MONO, RATE, starved.clone()).unwrap();
         (source, handle, starved)
     }
 
@@ -393,6 +416,21 @@ mod tests {
         }
         assert!(source.by_ref().all(|sample| sample == 0.0));
         assert_eq!(source.current_span_len(), Some(0));
+    }
+
+    #[test]
+    fn a_new_gain_is_heard_at_once_and_without_a_jump() {
+        let (mut source, handle, _) = start(4, None);
+        assert_eq!(heard(&mut source), 1.0);
+        std::thread::sleep(Duration::from_millis(300)); // All of it is decoded.
+        handle.set_gain(0.5);
+        let mut before = 1.0;
+        for frame in 2..=3 * CHUNK_FRAMES {
+            let gain = heard(&mut source) / frame as f32;
+            assert!((before - gain).abs() < 0.001, "{before} to {gain}");
+            before = gain;
+        }
+        assert!((before - 0.5).abs() < 0.0001);
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub trait Output {
     fn seek(&self, position: Duration);
     fn elapsed(&self) -> Duration;
     fn set_volume(&self, volume: f32);
+    /// Changes the gains of what is playing and queued, in that order.
+    fn set_gains(&self, gains_db: &[f64]);
     /// Fails once the device is gone, after which a new output is needed.
     fn check(&self) -> anyhow::Result<()>;
 }
@@ -58,6 +60,9 @@ impl Output for Engine {
     }
     fn set_volume(&self, volume: f32) {
         self.set_master_volume(volume)
+    }
+    fn set_gains(&self, gains_db: &[f64]) {
+        Engine::set_gains(self, gains_db)
     }
     fn check(&self) -> anyhow::Result<()> {
         Engine::check(self)
@@ -250,6 +255,15 @@ impl Player {
         let mut order = self.queue.order().to_vec();
         order.retain(|id| tracks.contains_key(id));
         self.change_order(order);
+        self.preview_gains(|track| track.gain_db);
+    }
+
+    /// Plays the loaded tracks with these gains until the next `update`.
+    pub fn preview_gains(&self, gain_db: impl Fn(&TrackRow) -> f64) {
+        if let Some(output) = &self.output {
+            let loaded = self.current.iter().chain(&self.preloaded);
+            output.set_gains(&loaded.map(gain_db).collect::<Vec<_>>());
+        }
     }
 
     fn change_order(&mut self, order: Vec<i64>) {
@@ -630,6 +644,7 @@ mod tests {
         files: RefCell<Vec<String>>,
         elapsed: Cell<Duration>,
         volume: Cell<f32>,
+        gains: RefCell<Vec<f64>>,
         lost: Cell<bool>,
     }
 
@@ -675,6 +690,9 @@ mod tests {
         fn set_volume(&self, volume: f32) {
             self.volume.set(volume);
         }
+        fn set_gains(&self, gains_db: &[f64]) {
+            self.gains.replace(gains_db.to_vec());
+        }
         fn check(&self) -> anyhow::Result<()> {
             anyhow::ensure!(!self.lost.take(), "disconnected");
             Ok(())
@@ -708,6 +726,19 @@ mod tests {
 
     fn now(player: &Player) -> Option<&str> {
         player.current().map(|t| t.path.as_str())
+    }
+
+    #[test]
+    fn changed_gains_reach_the_playing_and_the_preloaded_track() {
+        let (mut player, out) = player(&["a", "b", "c"]);
+        player.skip_to(id("a"));
+        out.elapsed.set(Duration::from_secs(58));
+        player.tick(); // Preloads b.
+        let mut changed = tracks(&["a", "b", "c"]);
+        changed[0].gain_db = -3.0;
+        changed[1].gain_db = 2.0;
+        player.update(changed);
+        assert_eq!(*out.gains.borrow(), [-3.0, 2.0]);
     }
 
     #[test]

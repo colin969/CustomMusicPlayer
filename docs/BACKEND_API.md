@@ -45,7 +45,7 @@ track_number, total_tracks, disc_number, total_discs, year, genre, composer,
 performer, comment, bitrate, sample_rate, channels, duration_ms, codec,
 song_gain_db, mtime_ms, size_bytes, missing, added_at, updated_at`) **plus**
 `album_title: String`, `album_artists: String` (joined `"; "`), `artists:
-String` (track artists, `"; "`), `gain_db: f64` (effective gain, see Gain).
+String` (track artists, `"; "`), `gain_db: f64` (effective gain, see Gain) and `album_gain_db`.
 
 `ArtistFacet { id, name, count }`, `AlbumFacet { id, title, count }` — counts
 are track counts, scoped by the other active filters.
@@ -201,7 +201,7 @@ Use this from the UI rather than `Engine` directly. It owns the queue, gapless
 preloading, shuffle/repeat, volume, and skipping of unplayable files.
 
 ```rust
-pub trait Output { /* play_now, enqueue, queued, pause, resume, stop, seek, elapsed, set_volume, check */ }
+pub trait Output { /* play_now, enqueue, queued, pause, resume, stop, seek, elapsed, set_volume, set_gains, check */ }
 impl Output for Engine {}
 pub type OpenOutput = Box<dyn Fn() -> anyhow::Result<Box<dyn Output>>>;
 impl Player {
@@ -214,6 +214,7 @@ impl Player {
     pub fn queue(&self) -> &[i64];  pub fn queued_tracks(&self) -> Rc<Vec<TrackRow>>; // play order
     pub fn pause / stop / next / previous(&mut self);  pub fn seek(&mut self, Duration);
     pub fn set_shuffle / set_repeat / set_gapless / set_volume(&mut self, ..);
+    pub fn preview_gains(&self, impl Fn(&TrackRow) -> f64); // heard until update()
     pub fn tick(&mut self);                            // poll while playing
     pub fn state / current / elapsed / duration / shuffle / repeat / volume(&self);
     pub fn take_error(&mut self) -> Option<String>;

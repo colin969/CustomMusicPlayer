@@ -53,6 +53,7 @@ pub struct TrackRow {
     pub duration_ms: Option<i64>,
     pub codec: Option<String>,
     pub song_gain_db: Option<f64>,
+    pub album_gain_db: Option<f64>,
     pub mtime_ms: Option<i64>,
     pub size_bytes: Option<i64>,
     pub missing: bool,
@@ -221,7 +222,7 @@ fn select_tracks(db: &Db, clauses: &str, params: Vec<Value>) -> Result<Vec<Track
              SELECT ar.name FROM track_artists ta \
              JOIN artists ar ON ar.id = ta.artist_id \
              WHERE ta.track_id = t.id AND ta.role = 'artist' ORDER BY ta.position \
-         ) ar), '') AS artists \
+         ) ar), '') AS artists, a.album_gain_db \
          FROM tracks t \
          JOIN albums a ON a.id = t.album_id \
          LEFT JOIN names ON names.album_id = a.id \
@@ -334,6 +335,7 @@ fn track_row_from_row(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
         updated_at: row.get(25)?,
         album_title: row.get(26)?,
         gain_db: row.get(27)?,
+        album_gain_db: row.get(30)?,
         album_artists: row.get(28)?,
         artists: row.get(29)?,
     })
@@ -934,6 +936,7 @@ mod tests {
 
         let a_two = find("A Two");
         assert_eq!(a_two.song_gain_db, None);
+        assert_eq!(a_two.album_gain_db, Some(-3.0));
         assert!((a_two.gain_db - (-3.0)).abs() < 1e-9);
 
         let b_one = find("B Disc One");

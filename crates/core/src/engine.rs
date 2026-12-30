@@ -75,8 +75,8 @@ impl Engine {
         })
     }
 
-    /// Plays one audio file: decodes it, applies the track gain to the
-    /// source, and appends it to the player. With gapless enabled the source
+    /// Plays one audio file: decodes it and appends it to the player, with the
+    /// track gain applied. With gapless enabled the source
     /// is queued behind any currently-playing sound; otherwise the player is
     /// stopped first.
     pub fn play_path(&self, path: &Path, gain_db: f64) -> anyhow::Result<()> {
@@ -106,7 +106,8 @@ impl Engine {
     fn open_track(&self, path: &Path, gain_db: f64) -> anyhow::Result<(ReadAhead, Handle)> {
         let config = self.sink.config();
         readahead::spawn(
-            open_source(path, gain_db)?,
+            open_source(path)?,
+            gain::db_to_linear(gain_db) as f32,
             config.channel_count(),
             config.sample_rate(),
             self.health.starved.clone(),
@@ -158,6 +159,17 @@ impl Engine {
         player.set_volume(*self.master_volume.lock().unwrap());
         *self.player.lock().unwrap() = player;
         self.tracks.lock().unwrap().clear();
+    }
+
+    /// Changes the track gains of what is playing and queued, in that order.
+    pub fn set_gains(&self, gains_db: &[f64]) {
+        // Lined up from the end: a finished track may not have been noticed by
+        // the caller yet.
+        self.current(|_| ());
+        let tracks = self.tracks.lock().unwrap();
+        for (track, gain_db) in tracks.iter().rev().zip(gains_db.iter().rev()) {
+            track.set_gain(gain::db_to_linear(*gain_db) as f32);
+        }
     }
 
     /// Sets the master volume (1.0 = unity). Track gain is applied per source,
@@ -223,18 +235,17 @@ impl Engine {
     }
 }
 
-/// Opens a file for playback with its track gain applied. Going through
+/// Opens a file for playback. Going through
 /// `File` tells the decoder the stream length, which seeking needs.
-fn open_source(path: &Path, gain_db: f64) -> anyhow::Result<impl Source + Send + 'static> {
+fn open_source(path: &Path) -> anyhow::Result<Box<dyn Source + Send>> {
     let mut file = File::open(path)
         .with_context(|| format!("failed to open audio file {}", path.display()))?;
     let failed = || format!("failed to decode audio file {}", path.display());
-    let decoder: Box<dyn Source + Send> = if opus::is_opus(&mut file).with_context(failed)? {
+    Ok(if opus::is_opus(&mut file).with_context(failed)? {
         Box::new(OpusSource::new(file).with_context(failed)?)
     } else {
         Box::new(rodio::Decoder::try_from(file).with_context(failed)?)
-    };
-    Ok(decoder.amplify(gain::db_to_linear(gain_db) as f32))
+    })
 }
 
 /// Opens the default output device, falling back to whatever configuration it
@@ -327,16 +338,13 @@ mod tests {
     }
 
     #[test]
-    fn opus_and_other_files_open_with_their_gain() {
+    fn opus_and_other_files_open() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let peak = |gain_db| {
-            let source = open_source(&fixtures.join("tone.opus"), gain_db).unwrap();
-            assert_eq!(source.total_duration(), Some(Duration::from_secs(3)));
-            source.fold(0f32, |peak, sample| peak.max(sample.abs()))
-        };
-        assert!((peak(-6.0) / peak(0.0) - 0.501).abs() < 0.001);
-        assert!(open_source(&fixtures.join("tone.flac"), 0.0).is_ok());
-        assert!(open_source(&fixtures.join("cover.png"), 0.0).is_err());
+        let mut source = open_source(&fixtures.join("tone.opus")).unwrap();
+        assert_eq!(source.total_duration(), Some(Duration::from_secs(3)));
+        assert!(source.any(|sample| sample.abs() > 0.01));
+        assert!(open_source(&fixtures.join("tone.flac")).is_ok());
+        assert!(open_source(&fixtures.join("cover.png")).is_err());
     }
 
     #[test]

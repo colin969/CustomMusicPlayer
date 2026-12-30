@@ -193,6 +193,53 @@ fn dragging_the_sliders_seeks_and_sets_the_volume() {
 }
 
 #[test]
+fn the_volume_text_swaps_to_the_offsets_of_the_playing_track() {
+    let mut ui = Harness::new(library(), Theme::light());
+    let y = HEIGHT - STATUS_BAR_HEIGHT + 13.0;
+    let text = (WIDTH - 63.0, y + 20.0);
+    // The track slider is where the volume was, the album one left of it.
+    let (track, album) = (WIDTH - 63.0, WIDTH - 63.0 - 122.0);
+    let saved = |ui: &Harness| {
+        let track = ui.read(|r| r.player().current().cloned()).unwrap();
+        (track.album_gain_db, track.song_gain_db)
+    };
+    ui.click(text.0, text.1);
+    // Nothing plays, so there is nothing to change.
+    ui.click(track + 30.0, y);
+    ui.double_click(TRACK_X, track_row_y(0));
+    ui.screenshot("offsets-none");
+    assert_eq!(saved(&ui), (None, None));
+
+    // The album's offset is heard while its slider moves and saved after.
+    ui.drag_hold((album, y), (album + 300.0, y));
+    assert_eq!(ui.audio.gains(), [12.0]);
+    assert_eq!(saved(&ui), (None, None));
+    ui.drop_at((album + 300.0, y));
+    assert_eq!(saved(&ui), (Some(12.0), None));
+
+    // The track's own one takes over.
+    ui.drag((track, y), (track - 300.0, y));
+    assert_eq!(saved(&ui), (Some(12.0), Some(-12.0)));
+    assert_eq!(ui.audio.gains(), [-12.0]);
+    ui.screenshot("offsets");
+    ui.click(track, y);
+    assert_eq!(saved(&ui), (Some(12.0), Some(0.0)));
+    ui.key("ctrl-z");
+    assert_eq!(saved(&ui), (Some(12.0), Some(-12.0)));
+    assert_eq!(ui.audio.gains(), [-12.0]);
+    ui.right_click(track, y);
+    assert_eq!(saved(&ui), (Some(12.0), None));
+    assert_eq!(ui.audio.gains(), [12.0]);
+
+    // Back to the volume, which was left alone.
+    assert_eq!(ui.read(|r| r.player().volume()), 1.0);
+    ui.click(text.0, text.1);
+    ui.drag((track, y), (track - 300.0, y));
+    assert_eq!(ui.read(|r| r.player().volume()), 0.0);
+    assert_eq!(saved(&ui), (Some(12.0), None));
+}
+
+#[test]
 fn library_filter_limits_the_table_and_what_plays() {
     let db = library();
     let soundtrack = {

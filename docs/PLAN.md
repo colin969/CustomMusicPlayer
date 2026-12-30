@@ -388,8 +388,8 @@ effective_db = song_gain_db ?? album_gain_db ?? 0.0
 linear_gain  = 10^(effective_db / 20)
 ```
 
-Master volume slider multiplies on top: `rodio_sink_volume = master * linear_gain`.
-We use one `rodio::Sink` (or one per track) and `set_volume` per track start.
+The master volume multiplies on top. The gain is applied to samples as they
+leave the decode-ahead buffer, so changing it is heard at once.
 Song precedence is handled by the `COALESCE` above, so the UI shows the same
 number the player applies.
 
@@ -479,6 +479,10 @@ Components:
   headers and art. Dragging from empty space (the art column, the gap below a
   short album, below the last track) selects tracks; dragging a track moves it.
 - **StatusBar** — item count, playback status, totals, codec line, volume slider.
+  Clicking the text under the volume swaps it for the offsets of the playing
+  album and track, and back (`ui/gain.rs`). Those go ±12 dB in steps of 0.5;
+  right click removes one. Volume and offsets are drawn as ramps, seeking as a
+  plain bar, like the reference.
 - **ArtPanel** — bottom-left album art (currently playing), smoothly scaled.
 
 ### 8.2 Theme / fonts / images

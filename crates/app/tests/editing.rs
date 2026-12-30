@@ -6,7 +6,7 @@ use app::theme::Theme;
 use app::ui::{
     Files, MENU_BAR_HEIGHT, SIDEBAR_WIDTH, STATUS_BAR_HEIGHT, Source, TRANSPORT_HEIGHT, menu,
 };
-use common::{HEIGHT, Harness, seed_album};
+use common::{HEIGHT, Harness, WIDTH, seed_album};
 use core::config::{Config, SavedState};
 use core::db::TempDb;
 use core::db::dao::libraries;
@@ -717,6 +717,12 @@ fn every_view_in_both_themes() {
         ui.double_click(X, track_y(1));
         ui.move_mouse(X, track_y(2)); // hover
         shot(&mut ui, "main");
+        let label = (WIDTH - 63.0, HEIGHT - 14.0);
+        ui.click(label.0, label.1);
+        ui.click(WIDTH - 40.0, HEIGHT - 33.0);
+        shot(&mut ui, "offsets");
+        ui.key("ctrl-z");
+        ui.click(label.0, label.1);
         ui.key("ctrl-p");
         shot(&mut ui, "power");
         ui.key("l");

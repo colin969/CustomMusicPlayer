@@ -4,9 +4,13 @@ use core::engine::PlaybackState;
 use core::query::TrackRow;
 use std::time::Duration;
 
-use gpui::{Context, IntoElement, ParentElement, SharedString, Styled, div, px, rgb};
+use gpui::{
+    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px, rgb,
+};
 
 use super::RootView;
+use super::gain::{self, GainKind, Gains, format_gain};
 use super::slider::{self, SliderBounds, SliderKind};
 use crate::theme::Theme;
 
@@ -95,13 +99,97 @@ fn codec_line(track: &TrackRow, elapsed: Duration) -> String {
     .join(" | ")
 }
 
+/// A slider and what it is set to. Clicking the text swaps the volume for the
+/// offsets of the playing track and back.
+fn labelled_slider(
+    theme: &Theme,
+    id: &'static str,
+    slider: impl IntoElement,
+    label: String,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let hover = rgb(theme.hover.value());
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(px(110.0))
+        .child(slider)
+        .child(
+            div()
+                .id(id)
+                .h(px(20.0))
+                .text_center()
+                .truncate()
+                .rounded_sm()
+                .hover(move |style| style.bg(hover))
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| root.swap_volume_sliders(cx)))
+                .child(label),
+        )
+        .into_any_element()
+}
+
+/// The offsets of the playing track, which are the album's unless it has its
+/// own. The track slider takes the place of the volume.
+fn gain_sliders(
+    theme: &Theme,
+    track: Option<&TrackRow>,
+    gains: &Gains,
+    cx: &mut Context<RootView>,
+) -> Vec<AnyElement> {
+    let track = track.map(|track| gains.current(track));
+    let track = track.as_ref();
+    let album_db = track.and_then(|t| t.album_id.map(|_| t.album_gain_db.unwrap_or(0.0)));
+    let album = slider::render(
+        theme,
+        SliderKind::Gain(GainKind::Album),
+        gain::position(album_db.unwrap_or(0.0)),
+        album_db.is_some(),
+        &gains.album_bounds,
+        cx,
+    );
+    let album_label = album_db.map_or("Album".into(), |db| format!("Album: {}", format_gain(db)));
+    let own = slider::render(
+        theme,
+        SliderKind::Gain(GainKind::Track),
+        gain::position(track.map_or(0.0, |track| track.gain_db)),
+        track.is_some(),
+        &gains.track_bounds,
+        cx,
+    );
+    let own_label = match track.map(|track| track.song_gain_db) {
+        None => "Track".into(),
+        Some(None) => "Track: as album".into(),
+        Some(Some(db)) => format!("Track: {}", format_gain(db)),
+    };
+    vec![
+        labelled_slider(theme, "album-gain", album, album_label, cx),
+        labelled_slider(theme, "track-gain", own, own_label, cx),
+    ]
+}
+
 pub fn render(
     theme: &Theme,
     status: Status,
     volume_bounds: &SliderBounds,
+    gains: &Gains,
     cx: &mut Context<RootView>,
 ) -> impl IntoElement {
     let (playing, codec) = now_playing(&status);
+    let sliders = if gains.shown {
+        gain_sliders(theme, status.track, gains, cx)
+    } else {
+        let slider = slider::render(
+            theme,
+            SliderKind::Volume,
+            status.volume,
+            true,
+            volume_bounds,
+            cx,
+        );
+        let label = format_db(status.volume_db);
+        vec![labelled_slider(theme, "volume", slider, label, cx)]
+    };
     let lines = |top: String, bottom: String| {
         div()
             .flex()
@@ -132,32 +220,12 @@ pub fn render(
         .child(
             div()
                 .flex_none()
-                .max_w(px(420.0))
+                .max_w(px(if gains.shown { 300.0 } else { 420.0 }))
                 .truncate()
                 .opacity(0.7)
                 .child(status.message),
         )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .w(px(110.0))
-                .child(slider::render(
-                    theme,
-                    SliderKind::Volume,
-                    status.volume,
-                    true,
-                    volume_bounds,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .h(px(20.0))
-                        .text_center()
-                        .child(format_db(status.volume_db)),
-                ),
-        )
+        .children(sliders)
 }
 
 #[cfg(test)]

@@ -356,6 +356,13 @@ Known differences from foobar: no spectrum display or output device list, and
 - Verify: `power` unit tests, `query` test for any/all, and
   `library_filter_limits_the_table_and_what_plays` in `ui.rs`.
 
+### ✅ Volume offsets in the status bar (user's request, 2026-12-30)
+- Clicking the text under the volume slider swaps it for the playing track's
+  album and track offsets (`ui/gain.rs`). Heard while dragging, saved on release
+  as one undo step. Offset changes from the tag editor or Undo are heard at once
+  too, because the gain moved behind the decode-ahead buffer.
+- The volume and offset sliders are ramps, as in the reference.
+
 ### Out of scope for now
 Decided by the user on 2026-12-30:
 - **General search box**: the user is considering a different, power-user

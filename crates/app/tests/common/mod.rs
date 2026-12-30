@@ -37,6 +37,7 @@ struct FakeState {
     files: RefCell<Vec<String>>,
     elapsed: Cell<Duration>,
     volume: Cell<f32>,
+    gains: RefCell<Vec<f64>>,
 }
 
 impl FakeOutput {
@@ -45,6 +46,10 @@ impl FakeOutput {
     }
     pub fn volume(&self) -> f32 {
         self.0.volume.get()
+    }
+    /// Gains last set for what is playing and queued.
+    pub fn gains(&self) -> Vec<f64> {
+        self.0.gains.borrow().clone()
     }
     pub fn finish_track(&self) {
         self.0.files.borrow_mut().remove(0);
@@ -79,6 +84,9 @@ impl Output for FakeOutput {
     }
     fn set_volume(&self, volume: f32) {
         self.0.volume.set(volume);
+    }
+    fn set_gains(&self, gains_db: &[f64]) {
+        self.0.gains.replace(gains_db.to_vec());
     }
     fn check(&self) -> anyhow::Result<()> {
         Ok(())
