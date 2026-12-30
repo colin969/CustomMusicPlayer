@@ -39,3 +39,7 @@ Present via pkg-config: `fontconfig`, `wayland-client`, `xkbcommon`, `xcb`,
   verifies each task's "Verify" step from docs/TASKS.md.
 - Visual QA agents are read-only, launched without a `model` override (harness
   default = vision-capable), and only screenshot/report — never edit code.
+
+## Test Files
+
+There is a test album in `test_audio` within the folder `album`. It has a cover and a few FLAC tracks that may prove useful. This is not committed to git for copyright reasons. If this folder is empty or not present, consider prompting the user about it first.

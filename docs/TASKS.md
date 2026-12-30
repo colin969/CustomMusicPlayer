@@ -84,21 +84,21 @@ fixes them. Do not fold visual fixes into the QA agent's job.
 
 ## Phase B — Backend core (verifiable with `cargo test`)
 
-### T04 — DB schema + migrations
+### ✅ T04 — DB schema + migrations
 - Implement the schema in PLAN.md §4.4 (tables, indexes, FTS5 virtual table +
   triggers), versioned migrations, `PRAGMA journal_mode=WAL`.
 - Connection helper (`Arc<Mutex<Connection>>`) + open-in-temp-dir for tests.
 - Verify: migration tests — fresh DB applies all migrations; reopen is
   idempotent; schema_version correct.
 
-### T05 — DAO layer
+### ✅ T05 — DAO layer
 - CRUD for tracks/albums/artists/libraries + join helpers (album_artists,
   track_artists with roles, album_libraries), all transactional.
 - Multi-value insert/split lives here (find-or-create artist, position order).
 - Verify: tests — create album with `A; B` album artists → two rows, order
   preserved; reassign works; cascades clean up.
 
-### T06 — Metadata reader (lofty wrapper)
+### ✅ T06 — Metadata reader (lofty wrapper)
 - `read(path) -> TrackMetadata`: title, artist(s), album, album artist(s),
   composer, performer, year, genre, track/disc numbers, comment, duration,
   bitrate, sample rate, channels, codec; embedded art extraction.
@@ -107,7 +107,7 @@ fixes them. Do not fold visual fixes into the QA agent's job.
 - Verify: tests against 2–3 committed tiny tagged fixtures (a few KB each) +
   pure-function tests for splitting and codec/duration parsing.
 
-### T07 — Scanner
+### ✅ T07 — Scanner
 - Walk library roots; extension filter; canonicalize paths; cheap `(mtime,size)`
   pre-check.
 - Upsert pipeline: new → insert + default `Music` library; changed → update +
@@ -117,7 +117,7 @@ fixes them. Do not fold visual fixes into the QA agent's job.
   no-ops, edited file updates, deleted file marked missing, new album gets
   `Music`.
 
-### T08 — Query engine
+### ✅ T08 — Query engine
 - `FilterState { artist_id, album_id, library_ids, search }` →
   `query::tracks(filter)` SQL (GROUP BY with album artists via `group_concat`).
 - Facet queries: `artists(filter)`, `albums(filter)` with counts, scoped by the
@@ -126,13 +126,13 @@ fixes them. Do not fold visual fixes into the QA agent's job.
 - Verify: seeded-DB tests — facet counts shrink under filtering; library filter
   includes only matching albums; order by album/disc/track.
 
-### T09 — Gain precedence
+### ✅ T09 — Gain precedence
 - `effective_gain_db = song_gain_db ?? album_gain_db ?? 0.0` implemented as SQL
   (COALESCE) and exposed through the query row; `db_to_linear(20*log10)` helper.
 - Verify: tests — song set beats album; album only; neither → 0; dB→linear math
   round-trips.
 
-### T10 — Playlists
+### ✅ T10 — Playlists
 - Schema + DAO for manual playlists (ordered `playlist_tracks`) and dynamic
   playlists (serialized `FilterState` in `filter_json`).
 - `resolve_playlist(id)` → `Vec<track_id>`: manual returns stored order;
