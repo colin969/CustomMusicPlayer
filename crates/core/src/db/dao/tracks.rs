@@ -349,21 +349,6 @@ pub fn library_counts(conn: &Connection, track_ids: &[i64]) -> anyhow::Result<Ve
     Ok(counts.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The libraries all tracks of an album are in, or `None` if they differ or
-/// there are no tracks.
-pub fn common_libraries(conn: &Connection, album_id: i64) -> anyhow::Result<Option<Vec<i64>>> {
-    let mut stmt = conn.prepare_cached("SELECT id FROM tracks WHERE album_id = ?1")?;
-    let ids = stmt.query_map(params![album_id], |row| row.get::<_, i64>(0))?;
-    let mut common = None;
-    for id in ids {
-        let libraries = libraries_for(conn, id?)?;
-        if *common.get_or_insert_with(|| libraries.clone()) != libraries {
-            return Ok(None);
-        }
-    }
-    Ok(common)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

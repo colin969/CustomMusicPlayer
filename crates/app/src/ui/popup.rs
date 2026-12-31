@@ -33,6 +33,8 @@ pub enum Choice {
     /// A dynamic playlist from the active filter.
     NewPlaylistFromFilter,
     RenamePlaylist(i64),
+    /// Shown in front of the name in the files.
+    EnglishName(i64),
     /// Shows a menu asking for confirmation.
     AskDeletePlaylist(i64),
     DeletePlaylist(i64),

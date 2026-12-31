@@ -61,6 +61,8 @@ pub struct TrackRow {
     pub updated_at: i64,
     pub album_title: String,
     pub album_artists: String,
+    /// The same with English names in front, if one of them has any.
+    pub album_artists_english: Option<String>,
     pub artists: String,
     pub gain_db: f64,
 }
@@ -69,6 +71,7 @@ pub struct TrackRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArtistFacet {
     pub id: i64,
+    /// As shown: with the English name in front, if there is one.
     pub name: String,
     pub count: i64,
 }
@@ -203,11 +206,18 @@ pub fn tracks_by_ids(db: &Db, ids: &[i64]) -> Result<Vec<TrackRow>> {
     select_tracks(db, clause, vec![list])
 }
 
+/// How an artist is shown: "English (Original)" if there is an English name.
+/// Expects the `artists` table aliased `ar`.
+const SHOWN_ARTIST: &str = "CASE WHEN ar.english_name IS NULL THEN ar.name \
+     ELSE ar.english_name || ' (' || ar.name || ')' END";
+
 /// `clauses` are ANDed to the query; see `filter_clauses` for the aliases.
 fn select_tracks(db: &Db, clauses: &str, params: Vec<Value>) -> Result<Vec<TrackRow>> {
     let sql = format!(
         "WITH names AS MATERIALIZED ( \
-             SELECT aa.album_id, group_concat(ar.name, '; ' ORDER BY aa.position) AS names \
+             SELECT aa.album_id, group_concat(ar.name, '; ' ORDER BY aa.position) AS names, \
+             CASE WHEN COUNT(ar.english_name) > 0 THEN \
+             group_concat({SHOWN_ARTIST}, '; ' ORDER BY aa.position) END AS english \
              FROM album_artists aa JOIN artists ar ON ar.id = aa.artist_id \
              GROUP BY aa.album_id) \
          SELECT t.id, t.path, t.dir, t.filename, t.album_id, t.title, t.track_number, \
@@ -222,7 +232,7 @@ fn select_tracks(db: &Db, clauses: &str, params: Vec<Value>) -> Result<Vec<Track
              SELECT ar.name FROM track_artists ta \
              JOIN artists ar ON ar.id = ta.artist_id \
              WHERE ta.track_id = t.id AND ta.role = 'artist' ORDER BY ta.position \
-         ) ar), '') AS artists, a.album_gain_db \
+         ) ar), '') AS artists, a.album_gain_db, names.english \
          FROM tracks t \
          JOIN albums a ON a.id = t.album_id \
          LEFT JOIN names ON names.album_id = a.id \
@@ -248,14 +258,14 @@ pub fn artists(db: &Db, filter: &FilterState) -> Result<Vec<ArtistFacet>> {
     let clauses = filter_clauses(filter, false, true, true, true, &mut params);
 
     let sql = format!(
-        "SELECT ar.id, ar.name, COUNT(DISTINCT t.id) \
+        "SELECT ar.id, {SHOWN_ARTIST}, COUNT(DISTINCT t.id) \
          FROM artists ar \
          JOIN album_artists aa ON aa.artist_id = ar.id \
          JOIN albums a ON a.id = aa.album_id \
          JOIN tracks t ON t.album_id = a.id \
          WHERE t.missing = 0{clauses} \
          GROUP BY ar.id \
-         ORDER BY ar.name COLLATE NOCASE"
+         ORDER BY COALESCE(ar.english_name, ar.name) COLLATE NOCASE, ar.id"
     );
 
     let conn = db.lock();
@@ -337,6 +347,7 @@ fn track_row_from_row(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
         gain_db: row.get(27)?,
         album_gain_db: row.get(30)?,
         album_artists: row.get(28)?,
+        album_artists_english: row.get(31)?,
         artists: row.get(29)?,
     })
 }
@@ -974,6 +985,62 @@ mod tests {
             .find(|f| f.id == seeded.artist_two)
             .expect("artist two facet");
         assert_eq!(artist_two.count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn english_names_are_shown_and_sorted_by() -> anyhow::Result<()> {
+        use crate::db::dao::artists as dao;
+        let tmp = TempDb::new()?;
+        let suisei = {
+            let conn = tmp.db().lock();
+            for (n, artist) in ["星街すいせい", "Zed", "Aki"].iter().enumerate() {
+                let album = albums::find_or_create(&conn, &album_upsert(artist, "X", &[artist]))?;
+                insert_track(
+                    &conn,
+                    album,
+                    &format!("/m/{n}.flac"),
+                    "T",
+                    1,
+                    1,
+                    &[artist, "Bo"],
+                )?;
+            }
+            dao::find_or_create(&conn, "星街すいせい")?
+        };
+        let names = || -> anyhow::Result<Vec<String>> {
+            let list = artists(tmp.db(), &FilterState::default())?;
+            Ok(list.into_iter().map(|artist| artist.name).collect())
+        };
+        assert_eq!(names()?, ["Aki", "Zed", "星街すいせい"]);
+
+        dao::set_english_name(&tmp.db().lock(), suisei, " Hoshimachi Suisei ")?;
+        assert_eq!(names()?, ["Aki", "Hoshimachi Suisei (星街すいせい)", "Zed"]);
+        let filter = FilterState {
+            artist_id: Some(suisei),
+            ..Default::default()
+        };
+        let row = super::tracks(tmp.db(), &filter)?.remove(0);
+        let shown = "Hoshimachi Suisei (星街すいせい)";
+        assert_eq!(row.album_artists_english.as_deref(), Some(shown));
+        assert_eq!(row.album_artists, "星街すいせい");
+        assert_eq!(row.artists, "星街すいせい; Bo");
+        let all = super::tracks(tmp.db(), &FilterState::default())?;
+        assert_eq!(
+            all.iter()
+                .filter(|row| row.album_artists_english.is_some())
+                .count(),
+            1
+        );
+        // Files keep the original name, so a scan must still find the artist by it.
+        assert_eq!(
+            dao::find_or_create(&tmp.db().lock(), "星街すいせい")?,
+            suisei
+        );
+
+        dao::set_english_name(&tmp.db().lock(), suisei, " ")?;
+        assert_eq!(dao::english_name(&tmp.db().lock(), suisei)?, None);
+        assert_eq!(names()?, ["Aki", "Zed", "星街すいせい"]);
         Ok(())
     }
 }

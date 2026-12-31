@@ -11,8 +11,8 @@ use rusqlite::Connection;
 
 use crate::db::Db;
 use crate::db::dao::albums::{self, AlbumUpsert};
-use crate::db::dao::libraries;
 use crate::db::dao::tracks::{self, TrackUpsert};
+use crate::folders;
 use crate::metadata;
 
 /// Audio file extensions picked up by the scanner (lowercase, without dot).
@@ -323,11 +323,7 @@ fn store_file(
             let album_id = create_album(&conn, &file.meta, title, album_artists, None)?;
             let upsert =
                 build_track_upsert(path, &file.meta, album_id, file.mtime, file.size, now, now);
-            // Along with the rest of its album, unless that is mixed.
-            let libraries = match tracks::common_libraries(&conn, album_id)? {
-                Some(libraries) => libraries,
-                None => libraries::default_id(&conn)?.into_iter().collect(),
-            };
+            let libraries = folders::for_new_track(&conn, path, album_id)?;
             let id = tracks::insert(&conn, &upsert)?;
             tracks::set_libraries(&conn, id, &libraries)
         }
@@ -599,7 +595,7 @@ fn has_audio_extension(path: &Path) -> bool {
         .is_some_and(|ext| AUDIO_EXTENSIONS.contains(&ext.as_str()))
 }
 
-fn is_hidden_or_denied(name: &str) -> bool {
+pub(crate) fn is_hidden_or_denied(name: &str) -> bool {
     name.starts_with('.')
         || DENY_DIRS
             .iter()
@@ -728,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn first_scan_inserts_tracks_and_attaches_music_library() -> anyhow::Result<()> {
+    fn first_scan_inserts_tracks_in_no_library() -> anyhow::Result<()> {
         let tmp = TempDb::new()?;
         let root = tmp.dir().join("music");
         let flac = root.join("Artist").join("Album").join("track.flac");
@@ -798,9 +794,8 @@ mod tests {
         assert!(flac_track.album_id.is_some());
         assert_ne!(flac_track.album_id, mp3_track.album_id);
 
-        let music_id = libraries::find_or_create(&conn, "Music")?;
         for id in [flac_track.id, mp3_track.id] {
-            assert_eq!(tracks::libraries_for(&conn, id)?, [music_id]);
+            assert!(tracks::libraries_for(&conn, id)?.is_empty());
         }
         Ok(())
     }
@@ -974,36 +969,6 @@ mod tests {
     }
 
     #[test]
-    fn renamed_and_removed_default_libraries_do_not_come_back() -> anyhow::Result<()> {
-        let tmp = TempDb::new()?;
-        let root = tmp.dir().join("music");
-        fs::create_dir(&root)?;
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone.flac");
-        let default = libraries::default_id(&tmp.db().lock())?.unwrap();
-        libraries::rename(&tmp.db().lock(), default, "Songs")?;
-        fs::copy(&fixture, root.join("1.flac"))?;
-        scan(&[root.clone()], tmp.db(), None)?;
-
-        let names = || -> anyhow::Result<Vec<String>> {
-            let list = libraries::list(&tmp.db().lock())?;
-            Ok(list.into_iter().map(|(_, name)| name).collect())
-        };
-        assert_eq!(names()?, ["ASMR", "Audiobook", "Songs", "Soundtrack"]);
-        let tagged: i64 = tmp.db().lock().query_row(
-            "SELECT count(*) FROM track_libraries WHERE library_id = ?1",
-            [default],
-            |row| row.get(0),
-        )?;
-        assert_eq!(tagged, 1);
-
-        libraries::delete(&tmp.db().lock(), default)?;
-        fs::copy(fixture.with_file_name("second.mp3"), root.join("2.mp3"))?;
-        assert_eq!(scan(&[root], tmp.db(), None)?.added, 1);
-        assert_eq!(names()?, ["ASMR", "Audiobook", "Soundtrack"]);
-        Ok(())
-    }
-
-    #[test]
     fn new_tracks_join_the_libraries_of_their_album() -> anyhow::Result<()> {
         let tmp = TempDb::new()?;
         let root = tmp.dir().join("music");
@@ -1021,48 +986,15 @@ mod tests {
         let (music, asmr) = {
             let conn = tmp.db().lock();
             let asmr = libraries::find_or_create(&conn, "ASMR")?;
-            (libraries::default_id(&conn)?.unwrap(), asmr)
+            (libraries::find_or_create(&conn, "Music")?, asmr)
         };
         let (first, start) = add(1)?;
-        assert_eq!(start, [music]);
-        tracks::set_libraries(&tmp.db().lock(), first, &[asmr])?;
+        assert!(start.is_empty());
+        tracks::set_libraries(&tmp.db().lock(), first, &[music, asmr])?;
         let (second, same) = add(2)?;
-        assert_eq!(same, [asmr]);
-        tracks::set_libraries(&tmp.db().lock(), second, &[])?;
-        assert_eq!(add(3)?.1, [music], "the album is mixed");
-        Ok(())
-    }
-
-    #[test]
-    fn new_album_gets_music_library() -> anyhow::Result<()> {
-        let tmp = TempDb::new()?;
-        let root = tmp.dir().join("music");
-        let flac = root.join("Artist").join("Album").join("track.flac");
-        copy_fixture(TONE, &flac);
-
-        let first = scan(&[root.clone()], tmp.db(), None)?;
-        assert_eq!(first.added, 1);
-
-        let mp3 = root
-            .join("Other Artist")
-            .join("Other Album")
-            .join("other.mp3");
-        copy_fixture(SECOND, &mp3);
-        let second = scan(&[root.clone()], tmp.db(), None)?;
-        assert_eq!(second.added, 1);
-        assert_eq!(second.unchanged, 1);
-
-        let conn = tmp.db().lock();
-        let music_id = libraries::find_or_create(&conn, "Music")?;
-
-        let mp3_path = canonical_string(&mp3);
-        let mp3_track = tracks::find_by_path(&conn, &mp3_path)?.expect("mp3 track");
-        let album_id = mp3_track.album_id.expect("album id");
-        assert_eq!(tracks::libraries_for(&conn, mp3_track.id)?, [music_id]);
-
-        let flac_path = canonical_string(&flac);
-        let flac_track = tracks::find_by_path(&conn, &flac_path)?.expect("flac track");
-        assert_ne!(flac_track.album_id, Some(album_id));
+        assert_eq!(same, [music, asmr]);
+        tracks::set_libraries(&tmp.db().lock(), second, &[music])?;
+        assert_eq!(add(3)?.1, [music], "only what all of them are in");
         Ok(())
     }
 }

@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 pub mod edit;
 pub mod engine;
+pub mod folders;
 pub mod gain;
 pub mod metadata;
 mod opus;

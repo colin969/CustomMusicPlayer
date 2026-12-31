@@ -110,12 +110,12 @@ fn items(page: Page, libraries: &[(i64, String)], filter: &FilterState) -> Vec<I
                 alt_act: Some(Act::ExcludeLibrary(*id)),
             });
             let mode = if filter.all_libraries {
-                "all of them (AND)"
+                "AND: in all ticked libraries"
             } else {
-                "any of them (OR)"
+                "OR: in any ticked library"
             };
             rows.chain([
-                Item::new('o', "Tracks must be in", Act::ToggleMatch).value(mode),
+                Item::new('o', mode, Act::ToggleMatch),
                 Item::new('a', "Show all, no filter", Act::AllLibraries),
             ])
             .collect()

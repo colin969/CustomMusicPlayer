@@ -9,8 +9,9 @@ use app::ui::{
 use common::{HEIGHT, Harness, WIDTH, seed_album};
 use core::config::{Config, SavedState};
 use core::db::TempDb;
-use core::db::dao::libraries;
+use core::db::dao::{libraries, tracks};
 use core::engine::PlaybackState;
+use core::folders::FolderLibraries;
 use core::metadata;
 use core::playlists::{self, PlaylistKind};
 use core::query;
@@ -1185,4 +1186,112 @@ fn the_context_menu_changes_the_libraries_of_the_selection() {
     assert_eq!(titles(&ui).len(), 4);
     click(&mut ui, library(2, 1));
     assert_eq!(names(&ui, 2), ["Audiobook"]);
+}
+
+#[test]
+fn folders_give_their_libraries_to_new_tracks() {
+    let db = TempDb::new().unwrap();
+    let files = common::real_files(&db, 3);
+    let root = std::fs::canonicalize(db.dir()).unwrap().join("collection");
+    let album = root.join("Vtubers/Aki/Old");
+    std::fs::create_dir_all(&album).unwrap();
+    std::fs::create_dir_all(root.join("Games")).unwrap();
+    std::fs::rename(files.join("1.flac"), album.join("1.flac")).unwrap();
+    let mut ui = Harness::with_roots(db, Theme::light(), vec![root.clone()]);
+    let of = |ui: &Harness, file: &str| -> Vec<String> {
+        let conn = ui.db.db().lock();
+        let path = album.join(file).display().to_string();
+        let track = tracks::find_by_path(&conn, &path).unwrap().unwrap();
+        let ids = tracks::libraries_for(&conn, track.id).unwrap();
+        let name = |id| libraries::by_id(&conn, id).unwrap().unwrap();
+        ids.into_iter().map(name).collect()
+    };
+    assert!(of(&ui, "1.flac").is_empty());
+
+    // The tree starts open at the first folder: collection, Games, Vtubers.
+    let row = |ix: usize| 55.0 + ROW * ix as f32;
+    let library = |ix: usize| (600.0, 60.0 + ROW * ix as f32);
+    ui.dispatch(menu::FolderLibraries);
+    ui.enter_dialog();
+    ui.screenshot("folder-libraries-start");
+    ui.click(100.0, row(2));
+    ui.click(library(1).0, library(1).1); // Audiobook
+    // Down to Aki and its album, by keyboard.
+    for key in ["right", "right", "right", "right"] {
+        ui.key(key);
+    }
+    ui.click(library(1).0, library(1).1); // set above, so this does nothing
+    ui.click(library(3).0, library(3).1); // Soundtrack
+    ui.screenshot("folder-libraries");
+    let marks = FolderLibraries::load(&ui.db.db().lock()).unwrap();
+    assert_eq!(marks.own(&root.join("Vtubers")).len(), 1);
+    assert_eq!(marks.own(&album).len(), 1);
+    assert_eq!(marks.inherited(&album.join("x")).len(), 2);
+    ui.key("escape");
+    ui.leave_dialog();
+
+    std::fs::rename(files.join("2.flac"), album.join("2.flac")).unwrap();
+    ui.dispatch(menu::RescanLibrary);
+    ui.advance(Duration::from_secs(1));
+    assert!(
+        of(&ui, "1.flac").is_empty(),
+        "known tracks stay as they are"
+    );
+    assert_eq!(of(&ui, "2.flac"), ["Soundtrack", "Audiobook"]);
+
+    // Closing a folder selects it, and what is set can be taken back. This time
+    // from the button in the preferences.
+    ui.dispatch(menu::Preferences);
+    ui.enter_dialog();
+    ui.screenshot("settings-folders");
+    ui.click(385.0, 52.0);
+    ui.key("escape");
+    ui.enter_dialog();
+    ui.click(100.0, row(2));
+    ui.click(library(1).0, library(1).1);
+    let marks = FolderLibraries::load(&ui.db.db().lock()).unwrap();
+    assert!(marks.own(&root.join("Vtubers")).is_empty());
+}
+
+#[test]
+fn artists_get_an_english_name() {
+    let db = TempDb::new().unwrap();
+    for artist in ["Aki", "Zed", "星街すいせい"] {
+        seed_album(&db, artist, artist, 2);
+    }
+    let mut ui = Harness::new(db, Theme::light());
+    let names = |ui: &Harness| -> Vec<String> {
+        let list = query::artists(ui.db.db(), &Default::default()).unwrap();
+        list.into_iter().map(|artist| artist.name).collect()
+    };
+    // The header, "All", then the artists.
+    let row = |ix: usize| MENU_BAR_HEIGHT + ROW * (ix as f32 + 2.5);
+    let start = |ui: &mut Harness, ix: usize| {
+        ui.right_click(60.0, row(ix));
+        ui.click(80.0, entry_y(row(ix), 0));
+    };
+    start(&mut ui, 2);
+    ui.type_text("Hoshimachi Suisei");
+    ui.screenshot("artist-name-input");
+    ui.key("enter");
+    let shown = "Hoshimachi Suisei (星街すいせい)";
+    assert_eq!(names(&ui), ["Aki", shown, "Zed"]);
+    ui.screenshot("artist-name");
+    ui.read(|r| {
+        let track = r
+            .tracks()
+            .iter()
+            .find(|track| track.artists == "星街すいせい");
+        assert_eq!(track.unwrap().album_artists_english.as_deref(), Some(shown));
+    });
+
+    // Escape leaves it, an empty name removes it. It moved up a row.
+    start(&mut ui, 1);
+    ui.type_text("Other");
+    ui.key("escape");
+    assert_eq!(names(&ui), ["Aki", shown, "Zed"]);
+    start(&mut ui, 1);
+    ui.key("backspace");
+    ui.key("enter");
+    assert_eq!(names(&ui), ["Aki", "Zed", "星街すいせい"]);
 }

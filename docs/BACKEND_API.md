@@ -125,8 +125,15 @@ duration and tags are the same and there is exactly one candidate on both sides.
 Tracks outside `roots` are marked missing, so do not scan with an empty list.
 An album whose tracks were all retagged keeps its id and gain; a
 split-off album inherits the gain; emptied albums are deleted. Tracks keep their
-libraries. New ones join those of their album if it is not mixed, else the
-default one.
+libraries. New ones join those of the folders above them, see `core::folders`.
+
+## Libraries on folders — `core::folders`
+
+`FolderLibraries::load(&Connection)`, then `own(folder)`, `inherited(path)` and
+`source(path, library)`; `set(&Connection, folder, library, on)`. Paths must be
+canonical, as in `tracks.path`. `children(folder, &FolderLibraries)` lists folders
+for browsing, including ones with libraries that are gone. It reads the disk, so
+call it in the background.
 
 ## Playlists — `core::playlists`
 
@@ -267,9 +274,9 @@ pub struct PlaybackConfig { pub gapless_enabled: bool, pub crossfade_ms: u64 }
 ## DAO (rarely needed directly) — `core::db::dao`
 
 `tracks::{find_by_id, find_by_path, insert, update, set_gain, mark_missing,
-artists_for, set_libraries, libraries_for, common_libraries}` · `albums::{find_or_create(AlbumUpsert), by_id, by_key, rename, set_gain,
-album_artists}` · `artists::find_or_create` ·
-`libraries::{find_or_create, list, default_id, rename, delete}`. `AlbumUpsert`/`TrackUpsert` mirror the
+artists_for, set_libraries, libraries_for}` · `albums::{find_or_create(AlbumUpsert), by_id, by_key, rename, set_gain,
+album_artists}` · `artists::{find_or_create, english_name, set_english_name}` ·
+`libraries::{find_or_create, list, rename, delete}`. `AlbumUpsert`/`TrackUpsert` mirror the
 tables; `TrackUpsert.track_artists: Vec<(role, name)>` where role ∈
 `"artist"|"composer"|"performer"`. All take `&Connection`.
 

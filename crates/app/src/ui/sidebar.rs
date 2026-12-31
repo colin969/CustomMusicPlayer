@@ -13,6 +13,7 @@ use gpui::{
     list, px, rgb,
 };
 
+use super::artist_names::Naming;
 use super::drag::{DraggedPlaylist, DraggedTracks, Ghost};
 use super::keys::{Confirm, Dismiss};
 use super::power::{Page, describe, filters_libraries};
@@ -133,6 +134,7 @@ impl Sidebar {
         theme: &Theme,
         filter: &FilterState,
         playlists: Playlists,
+        naming: Option<&Naming>,
         cover: Option<Arc<RenderImage>>,
         cx: &mut Context<RootView>,
     ) -> impl IntoElement {
@@ -156,6 +158,7 @@ impl Sidebar {
                 self.artist_list.clone(),
                 active.then_some(filter.artist_id),
                 FacetKind::Artist,
+                naming.map(|naming| (naming.artist, naming.original.clone(), naming.input.clone())),
                 weak.clone(),
                 false,
             ))
@@ -166,6 +169,7 @@ impl Sidebar {
                 self.album_list.clone(),
                 active.then_some(filter.album_id),
                 FacetKind::Album,
+                None,
                 weak,
                 true,
             ))
@@ -424,6 +428,7 @@ fn render_facet_section(
     list_state: ListState,
     selected: Option<Option<i64>>,
     kind: FacetKind,
+    naming: Option<(i64, String, Entity<TextInput>)>,
     weak: WeakEntity<RootView>,
     border_top: bool,
 ) -> Div {
@@ -450,6 +455,13 @@ fn render_facet_section(
             .bg(rgb(theme.list_bg.value()))
             .child(
                 list(list_state, move |ix, _window, _cx| match rows.get(ix) {
+                    Some(FacetRow::Entry { id, .. })
+                        if naming.as_ref().is_some_and(|(artist, ..)| artist == id) =>
+                    {
+                        let (_, original, input) = naming.as_ref().expect("checked");
+                        render_naming(&row_theme, original.clone(), input.clone(), weak.clone())
+                            .into_any_element()
+                    }
                     Some(row) => {
                         render_facet_row(&row_theme, ix, row, selected, kind, weak.clone())
                             .into_any_element()
@@ -459,6 +471,42 @@ fn render_facet_section(
                 .size_full(),
             ),
     )
+}
+
+/// An artist while the English name is typed in, next to the original.
+fn render_naming(
+    theme: &Theme,
+    original: String,
+    input: Entity<TextInput>,
+    weak: WeakEntity<RootView>,
+) -> impl IntoElement {
+    let cancel = weak.clone();
+    div()
+        .key_context("Dialog")
+        .flex()
+        .items_center()
+        .w_full()
+        .h(px(theme.row_height))
+        .pr(px(SECTION_PADDING))
+        .gap(px(ROW_GAP))
+        .on_action(move |_: &Confirm, window, cx| {
+            weak.update(cx, |root, cx| root.finish_naming(true, window, cx))
+                .ok();
+        })
+        .on_action(move |_: &Dismiss, window, cx| {
+            cancel
+                .update(cx, |root, cx| root.finish_naming(false, window, cx))
+                .ok();
+        })
+        .child(div().flex_1().min_w(px(0.0)).child(input))
+        .child(
+            div()
+                .flex_none()
+                .max_w(px(110.0))
+                .truncate()
+                .opacity(0.65)
+                .child(original),
+        )
 }
 
 fn render_facet_row(
@@ -511,6 +559,17 @@ fn render_facet_row(
     } else {
         let hover_bg = rgb(theme.hover.value());
         row_div = row_div.hover(move |style| style.bg(hover_bg));
+    }
+
+    if let (FacetKind::Artist, Some(id)) = (kind, value) {
+        let weak = weak.clone();
+        row_div = row_div.on_mouse_down(
+            MouseButton::Right,
+            move |event: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+                weak.update(cx, |root, cx| root.artist_menu(id, event.position, cx))
+                    .ok();
+            },
+        );
     }
 
     row_div.on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {

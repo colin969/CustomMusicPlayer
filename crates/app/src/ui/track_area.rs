@@ -150,7 +150,13 @@ fn build_rows(tracks: &[TrackRow], by_album: bool) -> Vec<TableRow> {
             }
             group_ix = 0;
             rows.push(TableRow::Group {
-                heading: group_heading(&track.album_artists, &track.album_title),
+                heading: group_heading(
+                    track
+                        .album_artists_english
+                        .as_ref()
+                        .unwrap_or(&track.album_artists),
+                    &track.album_title,
+                ),
                 first: ix,
             });
             current_group = Some(key);
@@ -760,6 +766,7 @@ mod tests {
             updated_at: 0,
             album_title: album.to_string(),
             album_artists: "Album Artist".to_string(),
+            album_artists_english: None,
             artists: artists.to_string(),
             gain_db: 0.0,
         }

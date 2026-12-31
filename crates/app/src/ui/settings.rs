@@ -11,7 +11,7 @@ use gpui::{
 use super::keys::{Confirm, Dismiss, FocusNext, FocusPrevious};
 use super::text_input::TextInput;
 use super::widgets::{button, labelled_check};
-use super::{APP_ID, FONT_FAMILY, RootView};
+use super::{APP_ID, FONT_FAMILY, RootView, folder_libraries};
 use crate::theme::Theme;
 
 pub const WIDTH: f32 = 520.0;
@@ -187,7 +187,7 @@ impl Render for Settings {
             folders = folders.child(line().opacity(0.6).child("None yet."));
         }
         for (ix, folder) in config.library_roots.iter().enumerate() {
-            let folder = folder.clone();
+            let (folder, browsed) = (folder.clone(), folder.clone());
             folders = folders.child(
                 line()
                     .child(
@@ -196,6 +196,14 @@ impl Render for Settings {
                             .min_w(px(0.0))
                             .truncate()
                             .child(folder.display().to_string()),
+                    )
+                    .child(
+                        button(&theme, ("folder-libraries", ix), "Libraries…", true).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let (root, folder) = (this.root.clone(), browsed.clone());
+                                cx.defer(move |cx| folder_libraries::open(root, Some(folder), cx));
+                            }),
+                        ),
                     )
                     .child(
                         button(&theme, ("remove-folder", ix), "Remove", true).on_click(

@@ -42,6 +42,14 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 5,
         sql: MIGRATION_5_TRACK_LIBRARIES,
     },
+    Migration {
+        version: 6,
+        sql: MIGRATION_6_FOLDER_LIBRARIES,
+    },
+    Migration {
+        version: 7,
+        sql: MIGRATION_7_ENGLISH_NAMES,
+    },
 ];
 
 /// Brings the database up to the latest schema version.
@@ -390,6 +398,22 @@ CREATE INDEX idx_track_libraries_lib ON track_libraries(library_id);
 DROP TABLE album_libraries;
 ";
 
+/// Migration 6: new tracks get the libraries of their folders instead of a
+/// default one.
+const MIGRATION_6_FOLDER_LIBRARIES: &str = "
+CREATE TABLE folder_libraries (
+    path TEXT NOT NULL,
+    library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+    PRIMARY KEY (path, library_id)
+) WITHOUT ROWID;
+ALTER TABLE libraries DROP COLUMN is_default;
+";
+
+/// Migration 7: names the user gives artists to find them by.
+const MIGRATION_7_ENGLISH_NAMES: &str = "
+ALTER TABLE artists ADD COLUMN english_name TEXT;
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +425,7 @@ mod tests {
         "albums",
         "album_artists",
         "track_libraries",
+        "folder_libraries",
         "tracks",
         "track_artists",
         "track_search",
@@ -495,6 +520,30 @@ mod tests {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         assert_eq!(rows, [(1, 1), (1, 3), (2, 1), (2, 3), (3, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_default_library_keeps_libraries_and_artists() -> anyhow::Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        for migration in &MIGRATIONS[..5] {
+            conn.execute_batch(migration.sql)?;
+        }
+        conn.execute_batch(
+            "INSERT INTO artists (id, name) VALUES (1, 'A');
+             INSERT INTO tracks (id, path, dir, filename, title, added_at, updated_at)
+             VALUES (1, '1', '', '', '', 0, 0);
+             INSERT INTO track_libraries (track_id, library_id) VALUES (1, 1), (1, 3);",
+        )?;
+        for migration in &MIGRATIONS[5..] {
+            conn.execute_batch(migration.sql)?;
+        }
+        let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0));
+        assert_eq!(count("SELECT COUNT(*) FROM libraries")?, 4);
+        assert_eq!(count("SELECT COUNT(*) FROM track_libraries")?, 2);
+        let unnamed = "SELECT COUNT(*) FROM artists WHERE name = 'A' AND english_name IS NULL";
+        assert_eq!(count(unnamed)?, 1);
         Ok(())
     }
 

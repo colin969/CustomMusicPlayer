@@ -17,8 +17,14 @@ I would rather you not submit a PR unless it's security or bug fix related. If i
 - **Libraries:** loosely tag individual tracks, such as "Game" or
   "Instrumental", then filter by them. Match any (OR) or all (AND) of the ticked
   libraries, and right-click one to exclude it.
-- **Volume offsets:** make an album or a single track louder or quieter. Click
-  the text below the volume slider to switch to the offset sliders.
+- **Folder libraries:** set libraries on your music folders, and new tracks in
+  them are tagged when they are scanned.
+- **Volume offsets:** make a whole album or a single track louder or quieter.
+  Click the text below the volume slider to switch to the album and track sliders,
+  and again to switch back.
+- **English artist names:** right-click an artist in the sidebar to add one. The
+  sidebar and album headings then show "English (Original)", sorted by the English
+  name. Your files stay as they are.
 - **Playback:** gapless, with shuffle, repeat and a queue that is restored on
   restart. Plays FLAC, MP3, Opus and other common formats.
 - **Playlists:** regular ones, or automatic ones that follow a filter.

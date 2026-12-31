@@ -24,6 +24,34 @@ pub fn by_id(conn: &Connection, id: i64) -> anyhow::Result<Option<String>> {
     Ok(rows.next().transpose()?)
 }
 
+/// The English name the user gave the artist, if any.
+pub fn english_name(conn: &Connection, id: i64) -> anyhow::Result<Option<String>> {
+    let sql = "SELECT english_name FROM artists WHERE id = ?1";
+    Ok(conn.query_row(sql, params![id], |row| row.get(0))?)
+}
+
+/// Sets the English name, or removes it if it is empty. Files do not change.
+pub fn set_english_name(conn: &Connection, id: i64, name: &str) -> anyhow::Result<()> {
+    let name = Some(name.trim()).filter(|name| !name.is_empty());
+    conn.execute(
+        "UPDATE artists SET english_name = ?2 WHERE id = ?1",
+        params![id, name],
+    )?;
+    Ok(())
+}
+
+/// A few files by this artist alone, whose sort tags may hold a Latin name.
+pub fn sample_files(conn: &Connection, id: i64) -> anyhow::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.path FROM tracks t JOIN album_artists aa ON aa.album_id = t.album_id
+         WHERE aa.artist_id = ?1 AND t.missing = 0
+           AND (SELECT COUNT(*) FROM album_artists o WHERE o.album_id = t.album_id) = 1
+         GROUP BY t.album_id ORDER BY t.id LIMIT 3",
+    )?;
+    let paths = stmt.query_map(params![id], |row| row.get(0))?;
+    Ok(paths.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Lists all artists as `(id, name)`, ordered by name.
 pub fn list(conn: &Connection) -> anyhow::Result<Vec<(i64, String)>> {
     let mut stmt = conn.prepare("SELECT id, name FROM artists ORDER BY name COLLATE NOCASE")?;

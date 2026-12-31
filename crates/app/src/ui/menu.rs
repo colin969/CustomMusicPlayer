@@ -26,6 +26,7 @@ actions!(
         NextTrack,
         PreviousTrack,
         ManageLibraries,
+        FolderLibraries,
         FixAlbumArtists,
         About
     ]
@@ -52,6 +53,7 @@ pub enum Command {
     NextTrack,
     PreviousTrack,
     ManageLibraries,
+    FolderLibraries,
     FixAlbumArtists,
     About,
 }
@@ -93,6 +95,7 @@ impl Command {
             Command::NextTrack => "Next",
             Command::PreviousTrack => "Previous",
             Command::ManageLibraries => "Manage Libraries…",
+            Command::FolderLibraries => "Folder Libraries…",
             Command::FixAlbumArtists => "Fix Missing Album Artists…",
             Command::About => "About Custom Music Player",
         }
@@ -119,6 +122,7 @@ impl Command {
             Command::NextTrack => Box::new(NextTrack),
             Command::PreviousTrack => Box::new(PreviousTrack),
             Command::ManageLibraries => Box::new(ManageLibraries),
+            Command::FolderLibraries => Box::new(FolderLibraries),
             Command::FixAlbumArtists => Box::new(FixAlbumArtists),
             Command::About => Box::new(About),
         }
@@ -144,6 +148,7 @@ impl Command {
             Command::NextTrack => MenuItem::action(self.label(), NextTrack),
             Command::PreviousTrack => MenuItem::action(self.label(), PreviousTrack),
             Command::ManageLibraries => MenuItem::action(self.label(), ManageLibraries),
+            Command::FolderLibraries => MenuItem::action(self.label(), FolderLibraries),
             Command::FixAlbumArtists => MenuItem::action(self.label(), FixAlbumArtists),
             Command::About => MenuItem::action(self.label(), About),
         }
@@ -214,6 +219,7 @@ pub fn sections() -> Vec<Section> {
                 Cmd(FixAlbumArtists),
                 Separator,
                 Cmd(ManageLibraries),
+                Cmd(FolderLibraries),
             ],
         },
         Section {

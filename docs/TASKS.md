@@ -426,3 +426,21 @@ T22 → T23 → T24 → T25 → T26 → T27 → T28
 ```
 
 Visual QA runs after each of T14–T22 and again at T28.
+
+### ✅ Libraries on folders (user's request, 2026-12-31)
+- Replaces the default `Music` library (migration 6). `core::folders` and
+  `ui/folder_libraries.rs`: a tree of the music folders, with check boxes for the
+  selected one. Inherited libraries are dimmed and name their folder. Rules in
+  PLAN §9. The user wants only newly scanned tracks to get them.
+- Folders are read when opened, in the background. Marked folders that are gone
+  stay listed, so that their libraries can be removed.
+- Verify: `folders` unit tests and `folders_give_their_libraries_to_new_tracks`.
+
+### ✅ English artist names (user's request, 2026-12-31)
+- Right click an artist in the sidebar. `artists.english_name` (migration 7),
+  typed in place. Shown as "English (Original)" in the sidebar, which sorts by it,
+  and in album headings; the user wants the original name everywhere else. Files
+  and album identity do not change.
+- Without one, the field suggests the album artist sort tag if that is in Latin
+  letters. Only Enter, or a change, saves it.
+- Verify: `english_names_are_shown_and_sorted_by`, `artists_get_an_english_name`.

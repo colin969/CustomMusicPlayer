@@ -121,6 +121,17 @@ pub fn read(path: &Path) -> anyhow::Result<TrackMetadata> {
     })
 }
 
+/// The album artist's name for sorting, if the file has one in Latin letters.
+pub fn latin_album_artist(path: &Path) -> Option<String> {
+    let file = lofty::read_from_path(path).ok()?;
+    let tag = file.primary_tag().or_else(|| file.first_tag())?;
+    let name = tag.get_string(ItemKey::AlbumArtistSortOrder)?.trim();
+    let latin = name.chars().any(|c| c.is_ascii_alphabetic());
+    // Accents are fine, but not Japanese, Cyrillic and so on.
+    let only = name.chars().all(|c| c < '\u{250}');
+    (latin && only).then(|| name.to_string())
+}
+
 /// Splits a multi-value tag string on `;`, trims each part, drops empty parts
 /// and removes duplicates (case-sensitively) while preserving first-seen order.
 pub fn split_multi(s: &str) -> Vec<String> {

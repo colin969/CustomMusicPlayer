@@ -43,7 +43,9 @@ use crate::theme::Theme;
 mod about;
 mod album_artists;
 pub mod art;
+mod artist_names;
 mod drag;
+mod folder_libraries;
 mod gain;
 pub mod keys;
 pub mod menu;
@@ -201,6 +203,7 @@ pub struct RootView {
     source: Source,
     /// Playlist being renamed in the sidebar.
     renaming: Option<Renaming>,
+    naming_artist: Option<artist_names::Naming>,
     popup: Option<Popup>,
     /// Page of the power menu, while it is open.
     power: Option<power::Page>,
@@ -293,6 +296,7 @@ impl RootView {
                 _ => Source::Library,
             },
             renaming: None,
+            naming_artist: None,
             popup: None,
             power: None,
             tagging: Default::default(),
@@ -1192,6 +1196,10 @@ impl RootView {
                 self.rename_playlist(id, window, cx);
                 Ok(())
             }
+            Choice::EnglishName(id) => {
+                self.name_artist(id, window, cx);
+                Ok(())
+            }
             Choice::AskDeletePlaylist(id) => {
                 let name = self.playlists.iter().find(|playlist| playlist.id == id);
                 let name = name.map_or("", |playlist| &playlist.name);
@@ -1221,6 +1229,7 @@ impl RootView {
                 | Choice::AddToQueue
                 | Choice::ReplaceQueue
                 | Choice::EditTags
+                | Choice::EnglishName(_)
                 | Choice::Cancel
         ) {
             self.refresh_playlists();
@@ -1535,7 +1544,14 @@ impl Render for RootView {
                 drop_line: self.dragging.playlist.filter(|_| cx.has_active_drag()),
             };
             self.sidebar
-                .render(&theme, &self.filter, playlists, cover, cx)
+                .render(
+                    &theme,
+                    &self.filter,
+                    playlists,
+                    self.naming_artist.as_ref(),
+                    cover,
+                    cx,
+                )
                 .into_any_element()
         });
         let empty = if self.source == Source::Queue {
@@ -1648,6 +1664,10 @@ impl Render for RootView {
                 .on_action(cx.listener(|view, _: &menu::SelectAll, _, cx| view.select_all(cx)))
                 .on_action(cx.listener(|_, _: &menu::Preferences, _, cx| open_settings(cx)))
                 .on_action(cx.listener(|_, _: &menu::ManageLibraries, _, cx| open_settings(cx)))
+                .on_action(cx.listener(|_, _: &menu::FolderLibraries, _, cx| {
+                    let root = cx.entity();
+                    cx.defer(move |cx| folder_libraries::open(root, None, cx));
+                }))
                 .on_action(cx.listener(|view, _: &menu::FixAlbumArtists, _, cx| {
                     view.check_album_artists(None, cx)
                 }))

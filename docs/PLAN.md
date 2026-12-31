@@ -120,10 +120,17 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE libraries (
     id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    is_default INTEGER NOT NULL DEFAULT 0  -- given to newly found albums (Music)
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE
 );
 -- seeded: Music, Soundtrack, Audiobook, ASMR (user-extensible)
+
+-- Libraries that new tracks in a folder join (migration 6, replacing a default
+-- library). Canonical paths.
+CREATE TABLE folder_libraries (
+    path TEXT NOT NULL,
+    library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+    PRIMARY KEY (path, library_id)
+);
 
 CREATE TABLE artists (
     id INTEGER PRIMARY KEY,
@@ -283,7 +290,7 @@ Inputs: configured **library roots** (folders). Pipeline:
 2. Canonicalize paths; skip hidden dirs / a deny-list.
 3. For each file, read `mtime_ms` + `size_bytes` cheaply; compare against DB.
    - **New** path → full tag read → insert track, find-or-create album +
-     artists, attach default `Music` library, extract art.
+     artists, attach the libraries of the folders above it (§9), extract art.
    - **Changed** (mtime/size differ) → full tag read → update track + album,
      reconcile artists/libraries (preserving app metadata by album key).
    - **Unchanged** → skip.
@@ -520,9 +527,14 @@ Components:
 
 - Seeded `Music`, `Soundtrack`, `Audiobook`, `ASMR`; users can add/rename/remove
   libraries.
-- New tracks from scan join the libraries of their album if all its tracks are in
-  the same ones, else the default library. That is `Music`, also after renaming
-  it. If the user removes it, they get no library and only show under "All".
+- Libraries can be set on folders (Library > Folder Libraries…, or the button
+  next to a music folder in the preferences). New tracks join those of every
+  folder above them. Without any they are in no library and only show under
+  "All"; nothing is tagged by default.
+- Only newly scanned tracks: known ones never change, also when moved, retagged
+  or when the folder's libraries change.
+- New tracks also join the libraries that all tracks of their album are in, apart
+  from those the others got from their own folders.
 - UI: the library filter in the power menu (§8); the set of selected libraries is part of
   `FilterState` and scopes the tracklist *and* shuffle/playback.
 - **Default: no library filter active** (show everything). Filter state is
