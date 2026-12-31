@@ -310,8 +310,7 @@ fails if a target is missed:
 (`target/ui-shots/qa-*.png`). Found and fixed: the cover panel squeezed the
 artist and album lists in low windows, and the playing track was hard to read
 when selected in the dark theme. The window is now at least 900x600.
-Known differences from foobar: no spectrum display or output device list, and
-"All (N)" counts tracks rather than artists or albums.
+Known differences from foobar: no spectrum display or output device list.
 
 ### ✅ After Phase E (user's notes from using the installed app)
 - **Development data**: debug builds use `custom-music-player-dev` folders. With
@@ -444,3 +443,13 @@ Visual QA runs after each of T14–T22 and again at T28.
 - Without one, the field suggests the album artist sort tag if that is in Latin
   letters. Only Enter, or a change, saves it.
 - Verify: `english_names_are_shown_and_sorted_by`, `artists_get_an_english_name`.
+
+### ✅ Sortable headers, "All" counts (user's requests, 2026-12-31)
+- Clicking **Album** (above the covers), **Artist** or **Year** sorts the albums
+  by it, clicking again reverses them. Albums stay whole: Artist means the album
+  artist (English name first), Year the earliest year on the album. Albums
+  without one come last. The order is kept over a restart and is also the order
+  tracks are queued in.
+- The queue and manual playlists keep their own order, so their headers do not
+  sort.
+- "All (N)" in the sidebar counts artists or albums, not tracks.

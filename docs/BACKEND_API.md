@@ -35,7 +35,7 @@ pub struct FilterState {
 }   // derives Debug, Clone, Default, PartialEq, Serialize, Deserialize
 
 pub fn tracks(db: &Db, filter: &FilterState) -> anyhow::Result<Vec<TrackRow>>;
-pub fn count(db: &Db, filter: &FilterState) -> anyhow::Result<usize>; // without loading them
+pub fn sort_albums(tracks: Vec<TrackRow>, sort: Sort) -> Vec<TrackRow>; // whole albums, by album, artist or year
 pub fn artists(db: &Db, filter: &FilterState) -> anyhow::Result<Vec<ArtistFacet>>;
 pub fn albums(db: &Db, filter: &FilterState) -> anyhow::Result<Vec<AlbumFacet>>;
 ```
@@ -265,7 +265,7 @@ Effective gain is already computed in SQL and exposed as `TrackRow.gain_db`
 
 ```rust
 pub struct Config { library_roots, theme: String, restore_filter: bool, playback: PlaybackConfig } // TOML
-pub struct SavedState { volume, shuffle, repeat, filter }                                          // JSON
+pub struct SavedState { volume, shuffle, repeat, filter, sort }                                          // JSON
 // Both: load(path) (defaults if there is no file, an error if it is broken), save(path) (atomic).
 pub struct PlaybackConfig { pub gapless_enabled: bool, pub crossfade_ms: u64 }
 // Default: gapless_enabled=true, crossfade_ms=0. Serialize/Deserialize.

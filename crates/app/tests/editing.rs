@@ -14,7 +14,7 @@ use core::engine::PlaybackState;
 use core::folders::FolderLibraries;
 use core::metadata;
 use core::playlists::{self, PlaylistKind};
-use core::query;
+use core::query::{self, Sort, SortKey};
 use core::queue::RepeatMode;
 use gpui::Modifiers;
 use std::path::Path;
@@ -362,6 +362,66 @@ fn volume_modes_and_filter_come_back_after_a_restart() {
     // By default the app starts with the whole library.
     let fresh = Harness::with_services(library(), Theme::light(), Config::default(), state, None);
     assert_eq!(titles(&fresh).len(), 5);
+}
+
+#[test]
+fn headers_sort_the_albums_and_are_remembered() {
+    let db = TempDb::new().unwrap();
+    seed_album(&db, "Alpha", "Cid", 2);
+    seed_album(&db, "Beta", "Aki", 1);
+    seed_album(&db, "Gamma", "Bo", 1);
+    for (album, year) in [("Alpha", 2001), ("Beta", 2020), ("Gamma", 1999)] {
+        let sql = "UPDATE tracks SET year = ?1 WHERE title LIKE ?2 || '%'";
+        db.db().lock().execute(sql, (year, album)).unwrap();
+    }
+    let ids: Vec<i64> = query::tracks(db.db(), &Default::default())
+        .unwrap()
+        .iter()
+        .map(|track| track.id)
+        .collect();
+    let mix = playlists::create_manual(db.db(), "Mix").unwrap();
+    playlists::add_tracks(db.db(), mix, &ids).unwrap();
+    let saved = files(db.dir());
+    let state_file = saved.state.clone();
+    let (config, state) = (Config::default(), SavedState::default());
+    let mut ui = Harness::with_services(db, Theme::light(), config, state, Some(saved));
+
+    let y = MENU_BAR_HEIGHT + 12.0;
+    let (album, artist, year) = (SIDEBAR_WIDTH + 60.0, SIDEBAR_WIDTH + 200.0, WIDTH - 186.0);
+    ui.click(artist, y);
+    assert_eq!(titles(&ui), ["Beta 1", "Gamma 1", "Alpha 1", "Alpha 2"]);
+    ui.click(artist, y);
+    assert_eq!(titles(&ui), ["Alpha 1", "Alpha 2", "Gamma 1", "Beta 1"]);
+    ui.screenshot("sorted");
+    ui.click(album, y);
+    assert_eq!(titles(&ui), ["Alpha 1", "Alpha 2", "Beta 1", "Gamma 1"]);
+    ui.click(album, y);
+    assert_eq!(titles(&ui), ["Gamma 1", "Beta 1", "Alpha 1", "Alpha 2"]);
+    ui.click(year, y);
+    assert_eq!(titles(&ui), ["Gamma 1", "Alpha 1", "Alpha 2", "Beta 1"]);
+    ui.click(year, y);
+    let by_year = ["Beta 1", "Alpha 1", "Alpha 2", "Gamma 1"];
+    assert_eq!(titles(&ui), by_year);
+
+    // Playing follows the order shown.
+    ui.double_click(X, track_y(0));
+    let queue: Vec<i64> = ui.read(|r| r.tracks().iter().map(|track| track.id).collect());
+    assert_eq!(ui.read(|r| r.player().queue().to_vec()), queue);
+
+    // Playlists keep their own order.
+    ui.click(60.0, playlist_y(0, 1));
+    ui.click(artist, y);
+    assert_eq!(titles(&ui), ["Alpha 1", "Alpha 2", "Beta 1", "Gamma 1"]);
+
+    ui.advance(Duration::from_millis(500));
+    let state = SavedState::load(&state_file).unwrap();
+    let expected = Sort {
+        by: SortKey::Year,
+        descending: true,
+    };
+    assert_eq!(state.sort, expected);
+    let again = restart(ui, Config::default(), files(state_file.parent().unwrap()));
+    assert_eq!(titles(&again), by_year);
 }
 
 #[test]

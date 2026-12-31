@@ -470,7 +470,8 @@ Components:
 - **TransportBar** — buttons + seek slider. Sits directly above the status bar,
   unlike in foobar, so the seek slider is next to the playing time (user's
   choice, 2026-12-30). Output selector dropdown: later.
-- **ArtistFacet / AlbumFacet** — virtualized lists with counts, `All (N)` rows.
+- **ArtistFacet / AlbumFacet** — virtualized lists with counts. The `All (N)`
+  row counts the artists or albums listed.
 - **Library row** — one line in the sidebar naming the active library filter.
   Clicking it opens the filter in the power menu.
 - **Power menu** (`ui/power.rs`, Ctrl+P) — a floating tree of options picked with

@@ -9,12 +9,12 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use core::query::TrackRow;
+use core::query::{Sort, SortKey, TrackRow};
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Div, Entity, InteractiveElement, IntoElement,
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
-    Pixels, Point, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    WeakEntity, Window, div, img, list, point, px, rgb,
+    Pixels, Point, RenderImage, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    StyledImage, WeakEntity, Window, div, img, list, point, px, rgb, svg,
 };
 
 use super::RootView;
@@ -45,6 +45,7 @@ const COL_LENGTH: Column = Column::Number(68.0);
 const ART_SIZE: f32 = 150.0;
 const ART_INSET: f32 = 9.0;
 const ART_COLUMN: f32 = ART_INSET * 2.0 + ART_SIZE;
+const COL_ART: Column = Column::Number(ART_COLUMN);
 /// Space below the art before the next album.
 const GROUP_GAP: f32 = 10.0;
 
@@ -220,6 +221,32 @@ fn header_cell(theme: &Theme, text: impl Into<SharedString>, column: Column) -> 
         .border_color(rgb(theme.gridline.value()))
 }
 
+/// A header that sorts the albums when clicked, with an arrow if they are
+/// sorted by it.
+fn sort_header(ctx: &RowContext, text: &'static str, column: Column, by: SortKey) -> Stateful<Div> {
+    let theme = &ctx.theme;
+    let root = ctx.root.clone();
+    let arrow = (ctx.sort.by == by).then(|| {
+        svg()
+            .path(if ctx.sort.descending {
+                "icons/opened.svg"
+            } else {
+                "icons/up.svg"
+            })
+            .flex_none()
+            .ml(px(3.0))
+            .size(px(8.0))
+            .text_color(rgb(theme.text.value()))
+    });
+    header_cell(theme, text, column)
+        .children(arrow)
+        .id(text)
+        .hover(|style| style.bg(rgb(theme.hover.value())))
+        .on_click(move |_, _, cx| {
+            root.update(cx, |root, cx| root.sort_by(by, cx)).ok();
+        })
+}
+
 /// The part of the album art that starts `offset` px down and falls within
 /// this row. Each row clips its own slice, so the art spans rows while every
 /// row stays independently virtualized.
@@ -255,6 +282,7 @@ pub(super) struct RowContext {
     pub art: Entity<ArtCache>,
     pub selected: Rc<HashSet<i64>>,
     pub playing: Option<i64>,
+    pub sort: Sort,
     /// Dragged tracks can be dropped between the rows.
     pub reorder: bool,
     pub drop_line: Option<DropLine>,
@@ -627,6 +655,21 @@ impl TrackTable {
         let theme = &ctx.theme.clone();
         let root = ctx.root.clone();
         let reorder = ctx.reorder;
+        // Playlists and the queue have an order of their own.
+        let sortable = |text, column, by| {
+            if self.by_album {
+                sort_header(&ctx, text, column, by).into_any_element()
+            } else {
+                header_cell(theme, text, column).into_any_element()
+            }
+        };
+        let album = self.by_album.then(|| {
+            // Above the art, in line with its left edge.
+            sort_header(&ctx, "Album", COL_ART, SortKey::Album)
+                .justify_start()
+                .border_l_0()
+                .pl(px(ART_INSET))
+        });
         let header = div()
             .flex()
             .flex_row()
@@ -640,8 +683,8 @@ impl TrackTable {
             .text_color(rgb(theme.text.value()))
             .text_size(px(theme.base_font_size))
             .pr(px(SCROLLBAR_GUTTER))
-            .child(div().flex_none().w(px(art_column(self.by_album))))
-            .child(header_cell(theme, "Artist", COL_ARTIST))
+            .children(album)
+            .child(sortable("Artist", COL_ARTIST, SortKey::Artist))
             .child(header_cell(theme, "#", COL_NUMBER))
             .children(title_cells(
                 self.by_album,
@@ -649,7 +692,7 @@ impl TrackTable {
                 "Album",
                 |text, column| header_cell(theme, text, column),
             ))
-            .child(header_cell(theme, "Year", COL_YEAR))
+            .child(sortable("Year", COL_YEAR, SortKey::Year))
             .child(header_cell(theme, "Bit rate", COL_BITRATE))
             .child(header_cell(theme, "Length", COL_LENGTH));
 

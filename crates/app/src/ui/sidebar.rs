@@ -46,9 +46,11 @@ enum FacetRow {
     Entry { id: i64, label: String, count: i64 },
 }
 
-fn build_artist_rows(facets: Vec<ArtistFacet>, total: usize) -> Vec<FacetRow> {
+fn build_artist_rows(facets: Vec<ArtistFacet>) -> Vec<FacetRow> {
     let mut rows = Vec::with_capacity(facets.len() + 1);
-    rows.push(FacetRow::All { count: total });
+    rows.push(FacetRow::All {
+        count: facets.len(),
+    });
     rows.extend(facets.into_iter().map(|facet| FacetRow::Entry {
         id: facet.id,
         label: facet.name,
@@ -57,9 +59,11 @@ fn build_artist_rows(facets: Vec<ArtistFacet>, total: usize) -> Vec<FacetRow> {
     rows
 }
 
-fn build_album_rows(facets: Vec<AlbumFacet>, total: usize) -> Vec<FacetRow> {
+fn build_album_rows(facets: Vec<AlbumFacet>) -> Vec<FacetRow> {
     let mut rows = Vec::with_capacity(facets.len() + 1);
-    rows.push(FacetRow::All { count: total });
+    rows.push(FacetRow::All {
+        count: facets.len(),
+    });
     rows.extend(facets.into_iter().map(|facet| FacetRow::Entry {
         id: facet.id,
         label: facet.title,
@@ -102,19 +106,13 @@ impl Sidebar {
 
     /// Replaces the facet rows. A list whose rows did not change keeps its
     /// scroll position, so picking an entry does not jump that list to the top.
-    pub fn set_facets(
-        &mut self,
-        artists: Vec<ArtistFacet>,
-        artist_total: usize,
-        albums: Vec<AlbumFacet>,
-        album_total: usize,
-    ) {
-        let artist_rows = build_artist_rows(artists, artist_total);
+    pub fn set_facets(&mut self, artists: Vec<ArtistFacet>, albums: Vec<AlbumFacet>) {
+        let artist_rows = build_artist_rows(artists);
         if *self.artist_rows != artist_rows {
             self.artist_list.reset(artist_rows.len());
             self.artist_rows = Rc::new(artist_rows);
         }
-        let album_rows = build_album_rows(albums, album_total);
+        let album_rows = build_album_rows(albums);
         if *self.album_rows != album_rows {
             self.album_list.reset(album_rows.len());
             self.album_rows = Rc::new(album_rows);
@@ -592,25 +590,22 @@ mod tests {
 
     #[test]
     fn artist_rows_start_with_all_and_keep_live_counts() {
-        let rows = build_artist_rows(
-            vec![
-                ArtistFacet {
-                    id: 1,
-                    name: "Artist A".into(),
-                    count: 3,
-                },
-                ArtistFacet {
-                    id: 2,
-                    name: "Artist B".into(),
-                    count: 2,
-                },
-            ],
-            5,
-        );
+        let rows = build_artist_rows(vec![
+            ArtistFacet {
+                id: 1,
+                name: "Artist A".into(),
+                count: 3,
+            },
+            ArtistFacet {
+                id: 2,
+                name: "Artist B".into(),
+                count: 2,
+            },
+        ]);
         assert_eq!(
             rows,
             vec![
-                FacetRow::All { count: 5 },
+                FacetRow::All { count: 2 },
                 FacetRow::Entry {
                     id: 1,
                     label: "Artist A".into(),
@@ -627,18 +622,15 @@ mod tests {
 
     #[test]
     fn album_rows_start_with_all_and_keep_live_counts() {
-        let rows = build_album_rows(
-            vec![AlbumFacet {
-                id: 10,
-                title: "Album X".into(),
-                count: 4,
-            }],
-            4,
-        );
+        let rows = build_album_rows(vec![AlbumFacet {
+            id: 10,
+            title: "Album X".into(),
+            count: 4,
+        }]);
         assert_eq!(
             rows,
             vec![
-                FacetRow::All { count: 4 },
+                FacetRow::All { count: 1 },
                 FacetRow::Entry {
                     id: 10,
                     label: "Album X".into(),
@@ -651,11 +643,11 @@ mod tests {
     #[test]
     fn empty_facets_still_show_the_all_row() {
         assert_eq!(
-            build_artist_rows(Vec::new(), 0),
+            build_artist_rows(Vec::new()),
             vec![FacetRow::All { count: 0 }]
         );
         assert_eq!(
-            build_album_rows(Vec::new(), 0),
+            build_album_rows(Vec::new()),
             vec![FacetRow::All { count: 0 }]
         );
     }

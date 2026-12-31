@@ -19,7 +19,7 @@ use core::edit::{self, LibraryEdits, Step, TrackEdit};
 use core::engine::PlaybackState;
 use core::player::{OpenOutput, Player};
 use core::playlists::{self, Playlist, PlaylistKind};
-use core::query::{self, FilterState, TrackRow};
+use core::query::{self, FilterState, Sort, SortKey, TrackRow};
 use core::queue::RepeatMode;
 use core::scan::ScanEvent;
 use gpui::{
@@ -190,7 +190,7 @@ pub struct RootView {
     /// The other end of a Shift selection, which the keyboard moves.
     lead: Option<i64>,
     /// Source and filter the table shows, to notice when they change.
-    shown: Option<(Source, FilterState)>,
+    shown: Option<(Source, FilterState, Sort)>,
     /// Revision of the queue the table shows, if it does.
     shown_queue: u64,
     dragging: Drag,
@@ -201,6 +201,8 @@ pub struct RootView {
     undoing: bool,
     playlists: Vec<Playlist>,
     source: Source,
+    /// Order of the albums, where tracks are shown under them.
+    sort: Sort,
     /// Playlist being renamed in the sidebar.
     renaming: Option<Renaming>,
     naming_artist: Option<artist_names::Naming>,
@@ -295,6 +297,7 @@ impl RootView {
                 Some(id) if config.restore_filter => Source::Playlist(id),
                 _ => Source::Library,
             },
+            sort: state.sort,
             renaming: None,
             naming_artist: None,
             popup: None,
@@ -758,6 +761,7 @@ impl RootView {
             shuffle: self.player.shuffle(),
             repeat: self.player.repeat(),
             filter: self.filter.clone(),
+            sort: self.sort,
             playlist: match self.source {
                 Source::Playlist(id) => Some(id),
                 _ => None,
@@ -1409,6 +1413,16 @@ impl RootView {
         cx.notify();
     }
 
+    /// Sorts the albums by a column, or reverses them if they already are.
+    fn sort_by(&mut self, by: SortKey, cx: &mut Context<Self>) {
+        self.sort = Sort {
+            by,
+            descending: self.sort.by == by && !self.sort.descending,
+        };
+        self.refresh_tracks();
+        cx.notify();
+    }
+
     fn refresh_all(&mut self) {
         self.load_playlists();
         self.refresh_tracks();
@@ -1424,7 +1438,12 @@ impl RootView {
             (_, Some(playlist)) => playlists::tracks_of(&self.db, playlist).map(Rc::new),
             (_, None) => query::tracks(&self.db, &self.filter).map(Rc::new),
         };
+        let by_album = !self.can_arrange();
         match tracks {
+            Ok(tracks) if by_album => {
+                let tracks = Rc::unwrap_or_clone(tracks);
+                self.tracks = Rc::new(query::sort_albums(tracks, self.sort));
+            }
             Ok(tracks) => self.tracks = tracks,
             Err(err) => {
                 self.tracks = Rc::new(Vec::new());
@@ -1437,9 +1456,8 @@ impl RootView {
         }
         self.anchor = self.anchor.filter(|id| shown.contains(id));
         self.lead = self.lead.filter(|id| shown.contains(id));
-        let showing = Some((self.source, self.filter.clone()));
+        let showing = Some((self.source, self.filter.clone(), self.sort));
         let same_view = showing == self.shown;
-        let by_album = !self.can_arrange();
         self.track_table
             .set_tracks(&self.tracks, by_album, same_view);
         self.shown = showing;
@@ -1448,32 +1466,6 @@ impl RootView {
     }
 
     fn refresh_facets(&mut self) {
-        let artist_total = if self.source == Source::Library && self.filter.artist_id.is_none() {
-            self.tracks.len()
-        } else {
-            let mut filter = self.filter.clone();
-            filter.artist_id = None;
-            match query::count(&self.db, &filter) {
-                Ok(count) => count,
-                Err(err) => {
-                    self.status = format!("Query failed: {err}").into();
-                    0
-                }
-            }
-        };
-        let album_total = if self.source == Source::Library && self.filter.album_id.is_none() {
-            self.tracks.len()
-        } else {
-            let mut filter = self.filter.clone();
-            filter.album_id = None;
-            match query::count(&self.db, &filter) {
-                Ok(count) => count,
-                Err(err) => {
-                    self.status = format!("Query failed: {err}").into();
-                    0
-                }
-            }
-        };
         let artists = match query::artists(&self.db, &self.filter) {
             Ok(artists) => artists,
             Err(err) => {
@@ -1492,8 +1484,7 @@ impl RootView {
             Ok(libraries) => self.sidebar.set_libraries(libraries),
             Err(err) => self.status = format!("Library query failed: {err}").into(),
         }
-        self.sidebar
-            .set_facets(artists, artist_total, albums, album_total);
+        self.sidebar.set_facets(artists, albums);
     }
 }
 
@@ -1518,6 +1509,7 @@ impl Render for RootView {
             art: self.art.clone(),
             selected: self.selected.clone(),
             playing: self.player.current().map(|track| track.id),
+            sort: self.sort,
             reorder: self.can_arrange(),
             drop_line: self.dragging.line.filter(|_| cx.has_active_drag()),
         };

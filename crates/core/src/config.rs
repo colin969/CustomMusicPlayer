@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::query::FilterState;
+use crate::query::{FilterState, Sort};
 use crate::queue::RepeatMode;
 
 /// Playback-related configuration.
@@ -80,6 +80,8 @@ pub struct SavedState {
     pub shuffle: bool,
     pub repeat: RepeatMode,
     pub filter: FilterState,
+    /// Order of the albums in the track table.
+    pub sort: Sort,
     /// Playlist that was open instead of the filtered library.
     pub playlist: Option<i64>,
     /// Track that was playing or paused.
@@ -97,6 +99,7 @@ impl Default for SavedState {
             shuffle: false,
             repeat: RepeatMode::Off,
             filter: FilterState::default(),
+            sort: Sort::default(),
             playlist: None,
             current: None,
             queue: Vec::new(),
@@ -145,6 +148,7 @@ fn write(path: &Path, text: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::db::TempDb;
+    use crate::query::SortKey;
 
     #[test]
     fn defaults_when_there_is_no_file_yet() {
@@ -180,6 +184,10 @@ mod tests {
             filter: FilterState {
                 library_ids: vec![2],
                 ..Default::default()
+            },
+            sort: Sort {
+                by: SortKey::Year,
+                descending: true,
             },
             playlist: Some(3),
             current: Some(5),

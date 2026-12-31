@@ -1,5 +1,6 @@
 //! Query engine: filters, facets, and track rows.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -175,18 +176,66 @@ pub fn tracks(db: &Db, filter: &FilterState) -> Result<Vec<TrackRow>> {
     select_tracks(db, &clauses, params)
 }
 
-/// How many tracks match, without loading them.
-pub fn count(db: &Db, filter: &FilterState) -> Result<usize> {
-    let mut params: Vec<Value> = Vec::new();
-    let clauses = filter_clauses(filter, true, true, true, true, &mut params);
-    let sql = format!(
-        "SELECT COUNT(*) FROM tracks t JOIN albums a ON a.id = t.album_id \
-         WHERE t.missing = 0{clauses}"
-    );
-    let count: i64 = db
-        .lock()
-        .query_row(&sql, rusqlite::params_from_iter(params), |row| row.get(0))?;
-    Ok(count as usize)
+/// What the albums in the track table are sorted by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortKey {
+    #[default]
+    Album,
+    /// Album artist, by the English name if there is one.
+    Artist,
+    Year,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Sort {
+    pub by: SortKey,
+    pub descending: bool,
+}
+
+/// Sorts the result of [`tracks`] by whole albums; the tracks within them keep
+/// their order. Equal albums stay sorted by title, and those without an artist
+/// or year come last either way.
+pub fn sort_albums(tracks: Vec<TrackRow>, sort: Sort) -> Vec<TrackRow> {
+    if sort == Sort::default() {
+        return tracks;
+    }
+    let mut albums: Vec<Vec<TrackRow>> = Vec::new();
+    for track in tracks {
+        match albums.last_mut() {
+            Some(album) if album[0].album_id == track.album_id => album.push(track),
+            _ => albums.push(vec![track]),
+        }
+    }
+    match sort.by {
+        SortKey::Album => albums.reverse(),
+        SortKey::Artist => sort_by_value(&mut albums, sort.descending, |album| {
+            let artist = album[0].album_artists_english.as_ref();
+            let artist = artist.unwrap_or(&album[0].album_artists).trim();
+            (!artist.is_empty()).then(|| artist.to_lowercase())
+        }),
+        SortKey::Year => sort_by_value(&mut albums, sort.descending, |album| {
+            album.iter().filter_map(|track| track.year).min()
+        }),
+    }
+    albums.into_iter().flatten().collect()
+}
+
+fn sort_by_value<V: Ord>(
+    albums: &mut [Vec<TrackRow>],
+    descending: bool,
+    value: impl Fn(&[TrackRow]) -> Option<V>,
+) {
+    if descending {
+        // `None` is the smallest, so reversed it comes last.
+        albums.sort_by_cached_key(|album| Reverse(value(album)));
+    } else {
+        albums.sort_by_cached_key(|album| {
+            let value = value(album);
+            (value.is_none(), value)
+        });
+    }
 }
 
 /// The members of a manual playlist, in playlist order.
@@ -653,7 +702,7 @@ mod tests {
             titles(&super::tracks(db, &filter)?),
             ["A One", "C Distinctive", "C Other"]
         );
-        assert_eq!(count(db, &filter)?, 3);
+        assert_eq!(tracks(db, &filter)?.len(), 3);
         let album = &albums(db, &filter)?[0];
         assert_eq!((album.id, album.count), (seeded.album_a, 1));
         let artist = &artists(db, &filter)?;
@@ -676,7 +725,7 @@ mod tests {
         let music = [seeded.lib_music];
         for filter in [filter(&music, false), filter(&music, true)] {
             assert_eq!(titles(&tracks(db, &filter)?), ["A One", "A Two"]);
-            assert_eq!(count(db, &filter)?, 2);
+            assert_eq!(tracks(db, &filter)?.len(), 2);
             assert_eq!(albums(db, &filter)?.len(), 1);
         }
 
@@ -735,7 +784,7 @@ mod tests {
             ..both
         };
         assert_eq!(titles(&tracks(db, &every)?), ["C Distinctive", "C Other"]);
-        assert_eq!(count(db, &every)?, 2);
+        assert_eq!(tracks(db, &every)?.len(), 2);
         assert_eq!(albums(db, &every)?.len(), 1);
         every.library_ids.clear();
         assert_eq!(tracks(db, &every)?.len(), all.len());
@@ -1042,5 +1091,35 @@ mod tests {
         assert_eq!(dao::english_name(&tmp.db().lock(), suisei)?, None);
         assert_eq!(names()?, ["Aki", "Zed", "星街すいせい"]);
         Ok(())
+    }
+
+    #[test]
+    fn albums_are_sorted_as_a_whole() {
+        let track = |id, album: i64, artist: &str, year| TrackRow {
+            id,
+            album_id: Some(album),
+            album_artists: artist.into(),
+            year,
+            ..Default::default()
+        };
+        let mut tracks = vec![
+            track(1, 1, "bo", Some(2001)),
+            track(2, 1, "bo", Some(1999)),
+            track(3, 2, "", None),
+            track(4, 3, "星街すいせい", Some(2020)),
+            track(5, 4, "Aki", Some(1999)),
+        ];
+        tracks[3].album_artists_english = Some("Hoshimachi Suisei (星街すいせい)".into());
+        let order = |by, descending| -> Vec<i64> {
+            let sorted = sort_albums(tracks.clone(), Sort { by, descending });
+            sorted.iter().map(|track| track.id).collect()
+        };
+        assert_eq!(order(SortKey::Album, false), [1, 2, 3, 4, 5]);
+        assert_eq!(order(SortKey::Album, true), [5, 4, 3, 1, 2]);
+        assert_eq!(order(SortKey::Artist, false), [5, 1, 2, 4, 3]);
+        assert_eq!(order(SortKey::Artist, true), [4, 1, 2, 5, 3]);
+        // The first album counts as 1999 and stays before the other one.
+        assert_eq!(order(SortKey::Year, false), [1, 2, 5, 4, 3]);
+        assert_eq!(order(SortKey::Year, true), [4, 1, 2, 5, 3]);
     }
 }
