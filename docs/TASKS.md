@@ -39,7 +39,8 @@ Checklist (derived from foobar2000):
 - Left sidebar: Artist facet, Album facet, playlists/library filter, bottom-left
   art panel.
 - Main track table grouped by album with art thumbnails; column order
-  Artist | # | Title | Album | Year | Bit rate | Length.
+  Artist | # | Title | Year | Bit rate | Length. Lists without art also have
+  Album, after the title.
 - Bottom status bar: item count, "Paused/Playing: artist - title", total length,
   codec line, volume slider.
 - Default font renders CJK (Noto Sans CJK JP) at ~12px (9pt); album art is
@@ -389,12 +390,24 @@ Known differences from foobar: no spectrum display or output device list, and
 - Test malloc settings inside the hidden compositor: `kwin_wayland` has a file
   capability, so glibc drops `MALLOC_*` variables given to it.
 
+### ✅ Desktop media controls (user's request, 2026-12-31)
+- KDE's taskbar preview, media player widget and media keys show and control
+  playback, over the D-Bus interface MPRIS. No own handling of media keys.
+- `crates/mpris` serves it on its own thread. `RootView::publish_media` tells it
+  what is playing, `media_command` does what it asks for. The cover is the small
+  copy from the cache folder.
+- It is a crate of its own because zbus's macros need the standard `core`, which
+  our `core` crate hides.
+- A second copy of the app gets a name of its own and leaves the first alone.
+- Raising the window is not offered.
+- Try it with `busctl --user introspect
+  org.mpris.MediaPlayer2.custom_music_player /org/mpris/MediaPlayer2`.
+
 ### Out of scope for now
 Decided by the user on 2026-12-30:
 - **General search box**: the user is considering a different, power-user
   approach. The backend (`FilterState.search`, whole words only) stays unused.
 - **Crossfade**: only if the user asks. The config field stays, without a UI.
-- **Media keys / desktop playback controls**: not needed.
 - **Output device dropdown**: later.
 
 ---

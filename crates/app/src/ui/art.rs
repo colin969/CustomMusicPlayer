@@ -176,12 +176,24 @@ fn load(track: &Path, pixels: u32, folder: Option<&Path>) -> Option<RenderImage>
     decode(&bytes, pixels)
 }
 
+fn copy_path(folder: &Path, fingerprint: u64, pixels: u32) -> PathBuf {
+    folder.join(format!("{fingerprint:016x}-{pixels}"))
+}
+
+/// File with a small copy of the track's cover, for other programs.
+pub fn cover_file(track: &Path, folder: &Path) -> Option<PathBuf> {
+    small_copy(track, COPY_PIXELS, folder)?;
+    let file = copy_path(folder, core::art::fingerprint(track)?, COPY_PIXELS);
+    file.exists().then_some(file)
+}
+
 /// The track's cover, at most `pixels` wide and high, from the cache folder.
 /// Makes the copy first if there is none, or if the original changed.
 fn small_copy(track: &Path, pixels: u32, folder: &Path) -> Option<Vec<u8>> {
     let Some(fingerprint) = core::art::fingerprint(track) else {
         return core::art::find_cover(track);
     };
+    let file = copy_path(folder, fingerprint, pixels);
     // The table and the panel often want the same cover at once: the second
     // waits for the copy instead of decoding the original as well.
     static BUSY: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
@@ -189,7 +201,6 @@ fn small_copy(track: &Path, pixels: u32, folder: &Path) -> Option<Vec<u8>> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
 
-    let file = folder.join(format!("{fingerprint:016x}-{pixels}"));
     if let Ok(copy) = std::fs::read(&file) {
         return Some(copy);
     }

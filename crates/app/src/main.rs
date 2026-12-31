@@ -9,6 +9,7 @@ use core::db::Db;
 use core::engine::Engine;
 use gpui::{App, AppContext, Bounds, QuitMode, WindowBounds, WindowOptions, size};
 use gpui_platform::application;
+use mpris::Media;
 
 fn load_bundled_fonts(cx: &App) {
     let fonts: Vec<Cow<'static, [u8]>> = vec![
@@ -104,12 +105,21 @@ fn main() {
                         cx.quit();
                         true
                     });
+                    let media = {
+                        let covers = files.covers.clone();
+                        Media::connect(
+                            core::app_name(),
+                            ui::APP_ID,
+                            Box::new(move |track| ui::art::cover_file(track, &covers)),
+                        )
+                    };
                     let services = Services {
                         config,
                         state,
                         files: Some(files),
                         notice,
                         open_output: Box::new(|| Ok(Box::new(Engine::new()?))),
+                        media: Some(media),
                     };
                     cx.new(|cx| RootView::new(db, theme, services, window, cx))
                 },

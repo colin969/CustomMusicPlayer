@@ -24,6 +24,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta,
     ScrollEvent, point, px, size,
 };
+use mpris::{Command, Media, Now};
 
 pub const WIDTH: f32 = 1280.0;
 pub const HEIGHT: f32 = 800.0;
@@ -101,6 +102,9 @@ pub struct Harness {
     window: AnyWindowHandle,
     pub root: Entity<RootView>,
     pub audio: FakeOutput,
+    /// What the desktop is told, and what it asks for.
+    pub now_playing: async_channel::Receiver<Now>,
+    media_commands: async_channel::Sender<Command>,
     pub db: TempDb,
 }
 
@@ -157,12 +161,14 @@ impl Harness {
         let handle = db.db().clone();
         let audio = FakeOutput::default();
         let device = audio.clone();
+        let (media, now_playing, media_commands) = Media::channels();
         let services = Services {
             config,
             state,
             files,
             notice: None,
             open_output: Box::new(move || Ok(Box::new(device.clone()))),
+            media: Some(media),
         };
         let window = cx
             .open_window(size(px(width), px(height)), |window, cx| {
@@ -178,6 +184,8 @@ impl Harness {
             root,
             audio,
             db,
+            now_playing,
+            media_commands,
         };
         // The pointer starts at (0, 0), which would hover the File menu.
         harness.move_mouse(width / 2.0, height - 100.0);
@@ -187,6 +195,15 @@ impl Harness {
             .unwrap();
         harness.cx.run_until_parked();
         harness
+    }
+
+    /// Uses the desktop's media controls. Returns what they show afterwards,
+    /// if that changed.
+    pub fn media(&mut self, command: Command) -> Option<Now> {
+        while self.now_playing.try_recv().is_ok() {}
+        self.media_commands.try_send(command).unwrap();
+        self.cx.run_until_parked();
+        std::iter::from_fn(|| self.now_playing.try_recv().ok()).last()
     }
 
     pub fn move_mouse(&mut self, x: f32, y: f32) {

@@ -173,6 +173,46 @@ fn transport_buttons_and_menu_actions_drive_the_player() {
 }
 
 #[test]
+fn the_desktop_media_controls_show_and_drive_the_player() {
+    use mpris::{Command, PlaybackState as State, RepeatMode};
+    let mut ui = Harness::new(library(), Theme::light());
+    let title = |now: &mpris::Now| now.status.track.as_ref().map(|t| t.title.clone());
+
+    // With nothing queued, play starts what the table shows.
+    let now = ui.media(Command::PlayPause).unwrap();
+    assert_eq!(now.status.state, State::Playing);
+    assert_eq!(title(&now).as_deref(), Some("Alpha 1"));
+    let track = now.status.track.unwrap();
+    assert_eq!(track.length, Duration::from_secs(180));
+    assert!(track.path.ends_with("01.flac"));
+
+    let now = ui.media(Command::Next).unwrap();
+    assert_eq!(title(&now).as_deref(), Some("Alpha 2"));
+    let now = ui.media(Command::Previous).unwrap();
+    assert_eq!(title(&now).as_deref(), Some("Alpha 1"));
+
+    let now = ui.media(Command::Seek(Duration::from_secs(90))).unwrap();
+    assert_eq!(now.position, Duration::from_secs(90));
+    assert!(now.jumped);
+    let now = ui.media(Command::Pause).unwrap();
+    assert_eq!(now.status.state, State::Paused);
+    assert!(!now.jumped);
+    assert!(ui.media(Command::Pause).is_none(), "nothing changed");
+
+    let now = ui.media(Command::Volume(0.5)).unwrap();
+    assert_eq!(now.status.volume, 0.5);
+    assert_eq!(ui.read(|r| r.player().volume()), 0.5);
+    assert!(ui.media(Command::Shuffle(true)).unwrap().status.shuffle);
+    let now = ui.media(Command::Repeat(RepeatMode::One)).unwrap();
+    assert_eq!(now.status.repeat, RepeatMode::One);
+
+    let now = ui.media(Command::Stop).unwrap();
+    assert_eq!(now.status.state, State::Stopped);
+    assert_eq!(now.status.track, None);
+    assert!(now.status.can_play);
+}
+
+#[test]
 fn dragging_the_sliders_seeks_and_sets_the_volume() {
     let mut ui = Harness::new(library(), Theme::light());
     ui.double_click(TRACK_X, track_row_y(0));

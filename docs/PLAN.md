@@ -24,7 +24,7 @@ Build a native Linux executable that:
    resolved live).
 
 Explicitly out of scope (for now): streaming services, ReplayGain analysis,
-video, device sync, crossfade, media keys and (for now) a general search box.
+video, device sync, crossfade and (for now) a general search box.
 Gapless playback and playlists are in scope (§4.5, §6).
 
 ---
@@ -473,10 +473,10 @@ Components:
   `O` for AND/OR and `A` for no filter.
 - **TrackTable** — `uniform_list`-style virtualized rows mixing two row types:
   album group headers (art thumbnail + "album artist / album title") and track
-  rows with columns Artist | # | Title | Album | Year | Bitrate | Length.
+  rows with columns Artist | # | Title | Year | Bitrate | Length.
   Follows the `data_table` example (columns + custom scrollbar). The queue and
   manual playlists have their own order, so they are a flat list without album
-  headers and art. Dragging from empty space (the art column, the gap below a
+  headers and art, but with an Album column after the title. Dragging from empty space (the art column, the gap below a
   short album, below the last track) selects tracks; dragging a track moves it.
 - **StatusBar** — item count, playback status, totals, codec line, volume slider.
   Clicking the text under the volume swaps it for the offsets of the playing
@@ -553,7 +553,7 @@ Resolved: show **everything** by default (no library filter); tag editor
 **writes back** to files; **gapless** is configurable; **playlists**
 (manual + dynamic) are in scope; **light + dark** themes both ship, JSON-based.
 
-Decided on 2026-12-30: no crossfade, media keys or general search box for now;
+Decided on 2026-12-30: no crossfade or general search box for now;
 drag and drop for playlists; undo covers tag edits only (docs/TASKS.md, Phase E).
 
 Provisional choices, made while building T22:

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/app"]
+members = ["crates/core", "crates/app", "crates/mpris"]
 resolver = "2"
 
 # Too slow unoptimized: decoding covers, and compiling the UI's shaders, which

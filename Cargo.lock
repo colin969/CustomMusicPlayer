@@ -223,14 +223,16 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "core",
  "gpui",
  "gpui_platform",
  "gpui_renderer_wgpu",
  "image",
+ "mpris",
  "serde",
  "serde_json",
  "unicode-segmentation",
@@ -1011,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "lofty",
@@ -3385,6 +3387,15 @@ checksum = "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191"
 dependencies = [
  "num-traits",
  "pxfm",
+]
+
+[[package]]
+name = "mpris"
+version = "0.2.0"
+dependencies = [
+ "async-channel",
+ "url",
+ "zbus 5.19.2",
 ]
 
 [[package]]

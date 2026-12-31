@@ -28,6 +28,7 @@ use gpui::{
     PathPromptOptions, Pixels, Point, Render, SharedString, Styled, Subscription, Window, div, px,
     rgb,
 };
+use mpris::Media;
 
 use art::ArtCache;
 use drag::{Band, Drag};
@@ -41,7 +42,7 @@ use crate::theme::Theme;
 
 mod about;
 mod album_artists;
-mod art;
+pub mod art;
 mod drag;
 mod gain;
 pub mod keys;
@@ -158,6 +159,8 @@ pub struct Services {
     pub notice: Option<String>,
     /// Opens the audio device, on first play.
     pub open_output: OpenOutput,
+    /// Desktop media controls.
+    pub media: Option<Media>,
 }
 
 /// What the table shows.
@@ -212,6 +215,7 @@ pub struct RootView {
     /// Scan again when the running scan ends, because the folders changed.
     scan_again: bool,
     player: Player,
+    media: Option<Media>,
     art: Entity<ArtCache>,
     focus: FocusHandle,
     seek_bounds: SliderBounds,
@@ -246,6 +250,7 @@ impl RootView {
             files,
             notice,
             open_output,
+            media,
         } = services;
         cx.set_global(theme.clone());
         let art = cx.new(|cx| ArtCache::new(files.as_ref().map(|files| files.covers.clone()), cx));
@@ -298,6 +303,7 @@ impl RootView {
             scanning: None,
             scan_again: false,
             player,
+            media,
             art,
             focus,
             seek_bounds: SliderBounds::default(),
@@ -316,6 +322,7 @@ impl RootView {
         view.restore_queue();
         view.refresh_library();
         view.start_ticking(cx);
+        view.follow_media(cx);
         if !view.config.library_roots.is_empty() {
             view.scan(cx);
         }
@@ -731,6 +738,7 @@ impl RootView {
         if self.player.state() == PlaybackState::Playing {
             self.control(|player| player.tick(), cx);
         }
+        self.publish_media();
         let progress = self.scanning.as_ref().and_then(|events| {
             events.try_iter().fold(None, |latest, event| match event {
                 ScanEvent::Progress { scanned, total, .. } => Some((scanned, total)),
@@ -782,7 +790,83 @@ impl RootView {
         if self.source == Source::Queue && self.player.revision() != self.shown_queue {
             self.refresh_tracks();
         }
+        self.publish_media();
         cx.notify();
+    }
+
+    /// Carries out what the desktop's media controls ask for.
+    fn follow_media(&self, cx: &mut Context<Self>) {
+        let Some(commands) = self.media.as_ref().map(Media::commands) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            while let Ok(command) = commands.recv().await {
+                if this
+                    .update(cx, |view, cx| view.media_command(command, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn media_command(&mut self, command: mpris::Command, cx: &mut Context<Self>) {
+        use mpris::Command;
+        match command {
+            Command::Play => self.play_button(Player::play, cx),
+            Command::PlayPause => self.play_button(Player::toggle, cx),
+            Command::Pause => self.control(Player::pause, cx),
+            Command::Stop => self.control(Player::stop, cx),
+            Command::Next => self.control(Player::next, cx),
+            Command::Previous => self.control(Player::previous, cx),
+            Command::Seek(position) => self.control(|player| player.seek(position), cx),
+            Command::Volume(volume) => self.control(|player| player.set_volume(volume), cx),
+            Command::Shuffle(shuffle) => self.control(|player| player.set_shuffle(shuffle), cx),
+            Command::Repeat(mode) => {
+                let mode = match mode {
+                    mpris::RepeatMode::Off => RepeatMode::Off,
+                    mpris::RepeatMode::All => RepeatMode::All,
+                    mpris::RepeatMode::One => RepeatMode::One,
+                };
+                self.control(|player| player.set_repeat(mode), cx)
+            }
+            Command::Quit => cx.quit(),
+        }
+    }
+
+    fn publish_media(&mut self) {
+        let Some(media) = &mut self.media else { return };
+        let player = &self.player;
+        let status = mpris::Status {
+            state: match player.state() {
+                PlaybackState::Stopped => mpris::PlaybackState::Stopped,
+                PlaybackState::Playing => mpris::PlaybackState::Playing,
+                PlaybackState::Paused => mpris::PlaybackState::Paused,
+            },
+            track: player.current().map(|track| mpris::Track {
+                id: track.id,
+                path: track.path.clone(),
+                title: track.title.clone(),
+                artist: track.artists.clone(),
+                album: track.album_title.clone(),
+                album_artist: track.album_artists.clone(),
+                number: track.track_number,
+                length: player.duration(),
+            }),
+            can_play: player.current().is_some()
+                || !player.queue().is_empty()
+                || !self.tracks.is_empty(),
+            volume: player.volume(),
+            shuffle: player.shuffle(),
+            repeat: match player.repeat() {
+                RepeatMode::Off => mpris::RepeatMode::Off,
+                RepeatMode::All => mpris::RepeatMode::All,
+                RepeatMode::One => mpris::RepeatMode::One,
+            },
+        };
+        media.publish(status, player.elapsed());
     }
 
     fn click_track(&mut self, id: i64, modifiers: Modifiers, play: bool, cx: &mut Context<Self>) {

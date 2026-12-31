@@ -1,0 +1,11 @@
+[package]
+name = "mpris"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+async-channel = "2.5.0"
+url = "2.5.9"
+# The version GPUI uses.
+zbus = "5.19.2"
