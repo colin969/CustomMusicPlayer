@@ -35,6 +35,8 @@ const COL_ARTIST: Column = Column::Text(3.0);
 const COL_NUMBER: Column = Column::Number(40.0);
 const COL_TITLE: Column = Column::Text(5.0);
 const COL_ALBUM: Column = Column::Text(3.0);
+/// Title and album together.
+const COL_TITLE_WIDE: Column = Column::Text(8.0);
 const COL_YEAR: Column = Column::Number(52.0);
 const COL_BITRATE: Column = Column::Number(80.0);
 const COL_LENGTH: Column = Column::Number(68.0);
@@ -206,7 +208,7 @@ fn cell(theme: &Theme, text: impl Into<SharedString>, column: Column) -> Div {
     .child(label)
 }
 
-fn header_cell(theme: &Theme, text: &'static str, column: Column) -> Div {
+fn header_cell(theme: &Theme, text: impl Into<SharedString>, column: Column) -> Div {
     cell(theme, text, column)
         .border_l_1()
         .border_color(rgb(theme.gridline.value()))
@@ -255,6 +257,22 @@ pub(super) struct RowContext {
 /// Width of the album art column, if there is one.
 fn art_column(by_album: bool) -> f32 {
     if by_album { ART_COLUMN } else { 0.0 }
+}
+
+/// The title and album cells. Under album headings the title takes the album's
+/// space as well.
+fn title_cells(
+    by_album: bool,
+    title: impl Into<SharedString>,
+    album: impl Into<SharedString>,
+    cell: impl Fn(SharedString, Column) -> Div,
+) -> impl Iterator<Item = Div> {
+    let (title_column, album) = if by_album {
+        (COL_TITLE_WIDE, None)
+    } else {
+        (COL_TITLE, Some(cell(album.into(), COL_ALBUM)))
+    };
+    std::iter::once(cell(title.into(), title_column)).chain(album)
 }
 
 fn render_row(
@@ -358,8 +376,12 @@ fn render_row(
             let cells = cells
                 .child(cell(theme, artist.clone(), COL_ARTIST))
                 .child(cell(theme, number.clone(), COL_NUMBER))
-                .child(cell(theme, title.clone(), COL_TITLE))
-                .child(cell(theme, album.clone(), COL_ALBUM))
+                .children(title_cells(
+                    by_album,
+                    title.clone(),
+                    album.clone(),
+                    |text, column| cell(theme, text, column),
+                ))
                 .child(cell(theme, year.clone(), COL_YEAR))
                 .child(cell(theme, bitrate.clone(), COL_BITRATE))
                 .child(cell(theme, length.clone(), COL_LENGTH));
@@ -615,8 +637,12 @@ impl TrackTable {
             .child(div().flex_none().w(px(art_column(self.by_album))))
             .child(header_cell(theme, "Artist", COL_ARTIST))
             .child(header_cell(theme, "#", COL_NUMBER))
-            .child(header_cell(theme, "Title", COL_TITLE))
-            .child(header_cell(theme, "Album", COL_ALBUM))
+            .children(title_cells(
+                self.by_album,
+                "Title",
+                "Album",
+                |text, column| header_cell(theme, text, column),
+            ))
             .child(header_cell(theme, "Year", COL_YEAR))
             .child(header_cell(theme, "Bit rate", COL_BITRATE))
             .child(header_cell(theme, "Length", COL_LENGTH));
