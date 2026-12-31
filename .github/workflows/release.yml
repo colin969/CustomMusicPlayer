@@ -1,0 +1,61 @@
+# Builds the Linux download and attaches it to a draft release. Only for version
+# tags such as v0.2.0, never for ordinary pushes or pull requests. Started by
+# hand ("Run workflow") it only builds, to check that a release would work.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    # Not "latest": the download needs a glibc at least as new as this one's.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      RUST_VERSION: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but crates/app/Cargo.toml says $version"
+            exit 1
+          fi
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config \
+            libasound2-dev libfontconfig-dev libfreetype-dev libopus-dev \
+            libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            librsvg2-bin
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      - name: Build
+        run: scripts/package.sh
+
+      - name: Create a draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" target/package/*.tar.xz
+          target/package/*.sha256 --draft --verify-tag --generate-notes
+          --title "$GITHUB_REF_NAME"

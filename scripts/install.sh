@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Installs the release build for the current user: program, icon and an entry
-# in the application menu. Run again to update. `--uninstall` removes them;
+# Installs the app for the current user: program, icon and an entry in the
+# application menu. In the source folder it builds the program first; in the
+# download the program is included. Run again to update. `--uninstall` removes them;
 # music, settings and library stay in either case.
 set -euo pipefail
-repo=$(cd "$(dirname "$0")/.." && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
 id=custom-music-player
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 bin=$HOME/.local/bin/$id
@@ -27,18 +28,31 @@ if [[ ${1:-} == --uninstall ]]; then
     exit
 fi
 
-(cd "$repo" && cargo build --release -p app)
-install -Dm755 "$repo/target/release/app" "$bin"
-install -Dm644 "$repo/packaging/$id.svg" "$icon"
+if [[ -f $here/$id ]]; then
+    program=$here/$id
+    files=$here
+else
+    repo=$(dirname "$here")
+    (cd "$repo" && cargo build --release -p app)
+    program=$repo/target/release/app
+    files=$repo/packaging
+fi
+install -Dm755 "$program" "$bin"
+install -Dm644 "$files/$id.svg" "$icon"
 # Plain sizes too, for programs that do not draw SVG icons.
-if command -v rsvg-convert > /dev/null; then
+if [[ -d $files/icons ]]; then
+    for png in "$files"/icons/*.png; do
+        size=$(basename "$png" .png)
+        install -Dm644 "$png" "$icons/${size}x$size/apps/$id.png"
+    done
+elif command -v rsvg-convert > /dev/null; then
     for size in 32 48 64 128 256; do
         mkdir -p "$icons/${size}x$size/apps"
         rsvg-convert -w "$size" -h "$size" "$icon" -o "$icons/${size}x$size/apps/$id.png"
     done
 fi
 mkdir -p "$(dirname "$entry")"
-sed "s|@EXEC@|\"$bin\"|" "$repo/packaging/$id.desktop" > "$entry"
+sed "s|@EXEC@|\"$bin\"|" "$files/$id.desktop" > "$entry"
 if command -v update-desktop-database > /dev/null; then
     update-desktop-database "$(dirname "$entry")" || true
 fi

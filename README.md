@@ -25,6 +25,22 @@ I would rather you not submit a PR unless it's security or bug fix related. If i
 - **Tag editing:** for one or many tracks at once, with undo.
 - **Low memory use:** about 20 to 35 MB with 1,000 tracks, excluding graphics memory and shared files.
 
+## Installing
+
+Linux only. Download the latest `.tar.xz` from the
+[releases](https://github.com/colin969/CustomMusicPlayer/releases), unpack it and
+run `./install.sh` inside. It installs for your user only; `./install.sh
+--uninstall` removes it again.
+
+It needs:
+
+- **libopus**, to play Opus files. The app does not start without it. The package
+  is called `libopus0` on Debian and Ubuntu, and `opus` on Fedora and Arch.
+- **glibc 2.39 or newer:** Ubuntu 24.04, Debian 13, Fedora 40 or later.
+
+To build it yourself, run `scripts/install.sh` in the source folder. That needs
+Rust, and the development files of ALSA, Opus, fontconfig, xcb and xkbcommon.
+
 ## Licence
 
 MIT, see [LICENSE](LICENSE). The bundled Noto Sans CJK JP fonts are under the
