@@ -56,7 +56,7 @@ Operating rules:
      Latin string renders in Noto Sans CJK JP at ~12px with no tofu boxes.
    If verification fails, send the exact error/feedback back to a follow-up
    cheap agent (fresh task or write_agent) until it passes.
-4. Do the visual check yourself from screenshots (see TOOLS.md).
+4. Do the visual check yourself from screenshots (see docs/TESTING.md).
 5. T01 may need system packages (see docs/gpui/getting-started.md). Install only
    what is missing and required. Use `sudo -A` if sudo asks for a password —
    never ask for a password yourself.
@@ -162,7 +162,7 @@ still outstanding, and stop.
 ```
 Continue Phase D of this Rust + GPUI desktop music player.
 
-First read, in full: TOOLS.md, docs/TASKS.md (Phase D + "Visual QA"),
+First read, in full: TOOLS.md, docs/TESTING.md, docs/TASKS.md (Phase D + "Visual QA"),
 docs/PLAN.md (§8 UI, §9 libraries, §10 config), docs/BACKEND_API.md and
 docs/gpui/api-notes.md. Phases A–C are complete;
 unticked tasks and "Open defects" in docs/TASKS.md are what is left.
@@ -195,7 +195,7 @@ tasks done, test status, remaining visual deviations, and stop.
 ```
 Do Phase E of this Rust + GPUI desktop music player.
 
-First read, in full: TOOLS.md, docs/TASKS.md (Phase E + "Visual QA"),
+First read, in full: TOOLS.md, docs/TESTING.md, docs/TASKS.md (Phase E + "Visual QA"),
 docs/PLAN.md (§7 external changes, §8 UI) and docs/gpui/api-notes.md. Phases
 A–D are complete.
 

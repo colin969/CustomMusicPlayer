@@ -1,25 +1,7 @@
-# Environment & tooling notes
+# Building and testing
 
-Facts about this machine and the available tools, so we don't recheck them each
-session. Verified 2026-12-30.
-
-## OS & packaging
-
-- CachyOS Linux (Arch-based, rolling). Package manager: **pacman** only (no
-  apt/dnf).
-- `sudo -A` for password-prompted sudo (never ask for a password ourselves).
-
-## Rust toolchain
-
-- `cargo` / `rustc` 1.100.1 at `/home/deck/hdd/Rust/.cargo/bin`.
-- crates.io is reachable (`cargo add` / `cargo build` fetch normally).
-
-## Graphics & display
-
-- Session: Wayland (`WAYLAND_DISPLAY=wayland-1`, `XDG_SESSION_TYPE=wayland`),
-  with an X11 bridge (`DISPLAY=:0`). GPUI will pick Wayland.
-- Vulkan: **RADV** driver present (`/usr/share/vulkan/icd.d/radeon_icd.json`);
-  `vulkaninfo` available.
+How to build, test and install the app, on any machine. Facts about the machine
+at hand are in `TOOLS.md`, which is not in git (see [CLAUDE.md](../CLAUDE.md)).
 
 ## Build speed vs. app speed
 
@@ -29,17 +11,12 @@ a release build (`cargo build --release -p app`) before changing the code.
 GPUI compiles its shaders for every window it opens, so opening one is never
 free.
 
-## GPUI Linux system deps (all satisfied)
-
-Present via pkg-config: `fontconfig`, `wayland-client`, `xkbcommon`, `xcb`,
-`xkbcommon-x11`, `vulkan`. Nothing to install for GPUI. Opus playback links the
-system's `opus` library the same way.
-
 ## Testing the UI
 
 Never test against the desktop session or the real library
 (`~/.local/share/custom-music-player`). Debug builds use folders ending in
-`-dev`, release builds the real ones, so set the XDG folders for those. Two sandboxed ways, both verified here:
+`-dev`, release builds the real ones, so set the XDG folders for those. There are
+two sandboxed ways, neither of which needs a display:
 
 1. **Headless harness (default)** — `crates/app/tests/ui.rs` (main window) and
    `editing.rs` (tag editor, playlists, settings) with `tests/common/mod.rs`. Runs the real `RootView` on a temporary DB with real
@@ -75,9 +52,6 @@ the same time, and unlike `--workspace` one failing does not skip the other. The
 test that needs a device: `cargo test -p core real_device -- --ignored`. Keep QA
 images in `target/ui-shots/`, not the repo root.
 
-Not installed: ImageMagick, `grim`, `wtype`, `ydotool`, `cage`, `weston`,
-`Xvfb`. Nothing above needs them.
-
 ## Installing
 
 `scripts/install.sh` builds the release version and installs program, icon and
@@ -85,11 +59,14 @@ menu entry for the current user; `--uninstall` removes them. To test it, point
 `HOME` and `XDG_DATA_HOME` at a temporary folder (and keep `CARGO_HOME` and
 `RUSTUP_HOME`).
 
-## Agents and models
+`scripts/package.sh` builds the download that people get: the same script and
+icons with the program included, in `target/package/`. Pushing a version tag such
+as `v0.2.0` makes GitHub build it and attach it to a draft release
+(`.github/workflows/release.yml`). The tag has to match the version in
+`crates/app/Cargo.toml`. Ordinary pushes build nothing.
 
-See "Who does the work" in docs/PROMPTS.md. In short: the main session
-implements and verifies; subagents are optional and only for independent work.
+## Test files
 
-## Test Files
-
-There is a test album in `test_audio` within the folder `album`. It has a cover and a few FLAC tracks that may prove useful. This is not committed to git for copyright reasons. If this folder is empty or not present, consider prompting the user about it first.
+`test_audio` holds a test album (`album`: a cover and a few FLAC tracks) and an
+Opus file (`opus`). It is not in git, for copyright reasons. If it is missing or
+empty, ask the user about it before relying on it.

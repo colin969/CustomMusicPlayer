@@ -1,2 +1,4 @@
 target
 test_audio
+# About one machine; CLAUDE.md says how to recreate it.
+/TOOLS.md

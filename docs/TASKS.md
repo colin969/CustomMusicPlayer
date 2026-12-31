@@ -26,7 +26,7 @@ in [gpui/](./gpui/).
 For any UI task (T14–T22) and at the integration stage:
 
 1. Add or update headless tests in `crates/app/tests/ui.rs` and take
-   screenshots in both themes (see "Testing the UI" in [TOOLS.md](../TOOLS.md)).
+   screenshots in both themes (see "Testing the UI" in [TESTING.md](TESTING.md)).
 2. Read the images, compare them against [PLAN.md](./PLAN.md) §8 and
    list *specific* deviations.
 3. Fix each one, or record it as deferred with the reason.

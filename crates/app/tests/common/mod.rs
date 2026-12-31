@@ -1,5 +1,5 @@
 //! Headless UI harness: runs the real `RootView` with real fonts and GPU
-//! rendering but no window, display server or user data. See TOOLS.md.
+//! rendering but no window, display server or user data. See docs/TESTING.md.
 #![allow(dead_code)]
 
 use std::borrow::Cow;
